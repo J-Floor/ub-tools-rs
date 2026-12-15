@@ -15,8 +15,21 @@ let exitFn = defaultExit;
 let vitest = null;
 let specs = [];
 let workerCwd = process.cwd();
+let prunedProjects = false;
 let closing = false;
 let queue = Promise.resolve();
+
+class PreserveOrderSequencer {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+  async shard(files) {
+    return files;
+  }
+  async sort(files) {
+    return files;
+  }
+}
 
 function setIpcWriter(fn = rawStdoutWrite) {
   ipcWrite = fn;
@@ -30,6 +43,7 @@ function resetDriverState() {
   vitest = null;
   specs = [];
   workerCwd = process.cwd();
+  prunedProjects = false;
   closing = false;
   queue = Promise.resolve();
   process.exitCode = 0;
@@ -41,6 +55,24 @@ function send(payload) {
 
 function toPosix(value) {
   return String(value).replace(/\\/g, '/');
+}
+
+function normalizePathKey(value) {
+  const posix = toPosix(value);
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+}
+
+function toRelPosix(absPath, cwd) {
+  if (!absPath) return '';
+  const absP = toPosix(absPath);
+  const cwdP = toPosix(cwd || process.cwd()).replace(/\/+$/, '');
+  const absKey = normalizePathKey(absP);
+  const cwdKey = normalizePathKey(cwdP);
+  if (absKey.startsWith(`${cwdKey}/`)) {
+    return absP.slice(cwdP.length + 1);
+  }
+  const rel = path.posix.relative(cwdP, absP);
+  return rel && !rel.startsWith('..') ? rel : absP;
 }
 
 function trimTail(lines, maxBytes = 4096) {
@@ -113,8 +145,10 @@ function buildCliOptions(msg) {
     fileParallelism: false,
     ui: false,
     open: false,
+    sharedViteServer: true,
     coverage: { enabled: false },
     reporters: [{ onInit() {} }],
+    sequence: { sequencer: PreserveOrderSequencer },
     fsModuleCache: false,
     experimental: { fsModuleCache: false },
   };
@@ -122,6 +156,78 @@ function buildCliOptions(msg) {
   assignMappedKeys(cli, opts, ['isolate', 'globals'], (v) => typeof v === 'boolean');
   applyOptionalCliFlags(cli, opts, msg);
   return cli;
+}
+
+function appendBraceToken(norm, i) {
+  const close = norm.indexOf('}', i + 1);
+  if (close <= i) return ['\\{', i];
+  const alts = norm
+    .slice(i + 1, close)
+    .split(',')
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return [`(?:${alts.join('|')})`, close];
+}
+
+function appendGlobToken(norm, i) {
+  const ch = norm[i];
+  if (ch === '*' && norm[i + 1] === '*') {
+    return norm[i + 2] === '/' ? ['(?:.*/)?', i + 2] : ['.*', i + 1];
+  }
+  if (ch === '*') return ['[^/]*', i];
+  if (ch === '?') return ['[^/]', i];
+  if (ch === '{') return appendBraceToken(norm, i);
+  return [/[.+^$()|[\]\\]/.test(ch) ? `\\${ch}` : ch, i];
+}
+
+function globToRegExp(pattern) {
+  const norm = toPosix(pattern).replace(/^\.\//, '');
+  let out = '^';
+  for (let i = 0; i < norm.length; i += 1) {
+    const [piece, nextIdx] = appendGlobToken(norm, i);
+    out += piece;
+    i = nextIdx;
+  }
+  return new RegExp(`${out}$`, process.platform === 'win32' ? 'i' : '');
+}
+
+function isConcreteFilterPath(filter) {
+  return typeof filter === 'string' && filter.length > 0 && (filter.includes('/') || /\.[cm]?[jt]sx?$/.test(filter));
+}
+
+function matchesAnyGlob(relPosix, globs) {
+  return Array.isArray(globs) && globs.some((g) => typeof g === 'string' && globToRegExp(g).test(relPosix));
+}
+
+function projectMatchesFilters(project, filterPaths) {
+  const inc = project.test?.include;
+  const exc = project.test?.exclude;
+  return filterPaths.some((f) => matchesAnyGlob(f, inc) && !matchesAnyGlob(f, exc));
+}
+
+function hasPrunableProjects(projects, filters) {
+  if (!Array.isArray(projects) || projects.length <= 1) return false;
+  if (!Array.isArray(filters) || filters.length === 0 || !filters.every(isConcreteFilterPath)) return false;
+  return projects.every((p) => p && typeof p === 'object' && Array.isArray(p.test?.include));
+}
+
+function pruneInlineProjectsConfig(userConfig, filters) {
+  const projects = userConfig?.test?.projects;
+  if (!hasPrunableProjects(projects, filters)) return false;
+  const normFilters = filters.map((f) => toPosix(f).replace(/^\.\//, ''));
+  const kept = projects.filter((p) => projectMatchesFilters(p, normFilters));
+  if (kept.length === 0 || kept.length >= projects.length) return false;
+  userConfig.test.projects = kept;
+  return true;
+}
+
+function createProjectPrunePlugin(filters, onPruned) {
+  return {
+    name: 'mutator:prune-inline-projects',
+    enforce: 'pre',
+    config(userConfig) {
+      if (pruneInlineProjectsConfig(userConfig, filters)) onPruned();
+    },
+  };
 }
 
 function pushAbsCandidates(raw, rootPosix, cwd, mutatedAbs) {
@@ -244,14 +350,19 @@ function recordModuleErrors(mod, counts, tailLines) {
   return modErrors.length;
 }
 
+function recordFailedTestCase(tc, result, counts, tailLines) {
+  counts.failedTests += 1;
+  if (!counts.failingTestId && tc.id) counts.failingTestId = String(tc.id);
+  const firstErr = Array.isArray(result.errors) ? result.errors[0] : null;
+  tailLines.push(`FAIL ${tc.fullName || tc.name}: ${errorText(firstErr)}`);
+}
+
 function recordTestCase(tc, counts, tailLines) {
   counts.totalTests += 1;
   const result = typeof tc.result === 'function' ? tc.result() : null;
-  if (!result || result.state !== 'failed') return;
-  counts.failedTests += 1;
-  const firstErr = Array.isArray(result.errors) ? result.errors[0] : null;
-  const label = tc.fullName || tc.name;
-  tailLines.push(`FAIL ${label}: ${errorText(firstErr)}`);
+  const state = result ? result.state : null;
+  if (state === 'passed' || state === 'failed') counts.executedTests += 1;
+  if (state === 'failed') recordFailedTestCase(tc, result, counts, tailLines);
 }
 
 function recordModuleTests(mod, counts, tailLines) {
@@ -300,7 +411,7 @@ function isRunPassing(counts, unhandledErrors, exitCode, testModules) {
 
 function summarizeRun(res, vitestInstance) {
   const testModules = extractTestModules(res, vitestInstance);
-  const counts = { totalTests: 0, failedTests: 0, moduleFailures: 0 };
+  const counts = { totalTests: 0, executedTests: 0, failedTests: 0, moduleFailures: 0, failingTestId: null };
   const tailLines = [];
   for (const mod of testModules) recordTestModule(mod, counts, tailLines);
   const unhandledErrors = countUnhandledErrors(res, vitestInstance, counts, tailLines);
@@ -308,11 +419,121 @@ function summarizeRun(res, vitestInstance) {
   return {
     testModules,
     totalTests: counts.totalTests,
+    executedTests: counts.executedTests,
     failedTests: counts.failedTests,
+    failingTestId: counts.failingTestId,
     unhandledErrors,
     exitCode,
     passed: isRunPassing(counts, unhandledErrors, exitCode, testModules),
     outputTail: trimTail(tailLines),
+  };
+}
+
+function moduleDurationMs(mod) {
+  const diag = typeof mod.diagnostic === 'function' ? mod.diagnostic() : null;
+  if (!diag) return 0;
+  return (Number(diag.duration) || 0) + (Number(diag.collectDuration) || 0) + (Number(diag.setupDuration) || 0);
+}
+
+function collectNumericIds(list) {
+  return Array.isArray(list) ? list.filter((n) => typeof n === 'number') : [];
+}
+
+function readTestDurationMs(tc) {
+  const tcDiag = typeof tc.diagnostic === 'function' ? tc.diagnostic() : null;
+  return tcDiag ? Number(tcDiag.duration) || 0 : 0;
+}
+
+function extractTestDiag(tc, moduleHitsSet) {
+  const meta = typeof tc.meta === 'function' ? tc.meta() : null;
+  for (const id of collectNumericIds(meta?.__mutModuleHits)) moduleHitsSet.add(id);
+  const fullName = tc.fullName || tc.name || '';
+  return {
+    concurrent: Boolean(tc.options?.concurrent === true),
+    entry: {
+      id: tc.id ? String(tc.id) : '',
+      fullName: String(fullName),
+      durationMs: readTestDurationMs(tc),
+      hits: collectNumericIds(meta?.__mutHits),
+    },
+  };
+}
+
+function extractSingleSpecDiag(mod, cwd) {
+  const moduleHitsSet = new Set();
+  let hasConcurrent = false;
+  const tests = [];
+  const allTests = mod.children && typeof mod.children.allTests === 'function' ? mod.children.allTests() : [];
+  for (const tc of allTests) {
+    const parsed = extractTestDiag(tc, moduleHitsSet);
+    if (parsed.concurrent) hasConcurrent = true;
+    tests.push(parsed.entry);
+  }
+  return {
+    relPath: toRelPosix(mod.moduleId || '', cwd),
+    durationMs: moduleDurationMs(mod),
+    hasConcurrent,
+    moduleHits: Array.from(moduleHitsSet),
+    tests,
+  };
+}
+
+function extractSpecDiagnostics(testModules, cwd) {
+  return (testModules || []).map((mod) => extractSingleSpecDiag(mod, cwd));
+}
+
+function sortSpecsShortestFirst(specList, specDiagnostics, cwd) {
+  if (!Array.isArray(specDiagnostics) || specDiagnostics.length === 0) return;
+  const durMap = new Map();
+  for (const d of specDiagnostics) {
+    durMap.set(normalizePathKey(d.relPath), d.durationMs);
+  }
+  specList.sort((a, b) => {
+    const da = durMap.get(normalizePathKey(toRelPosix(a.moduleId || '', cwd))) ?? Number.MAX_SAFE_INTEGER;
+    const db = durMap.get(normalizePathKey(toRelPosix(b.moduleId || '', cwd))) ?? Number.MAX_SAFE_INTEGER;
+    return da - db;
+  });
+}
+
+function buildRoutedSpecEntry(byRel, entry) {
+  if (!entry || !entry.relPath) return null;
+  const base = byRel.get(normalizePathKey(entry.relPath));
+  if (!base) return null;
+  const testIds = Array.isArray(entry.testIds) ? entry.testIds.filter(Boolean) : [];
+  if (testIds.length > 0 && base.project && typeof base.project.createSpecification === 'function') {
+    return base.project.createSpecification(base.moduleId, { testIds });
+  }
+  return base;
+}
+
+function resolveRoutedSpecs(baseSpecs, routeSpecs, cwd) {
+  if (!Array.isArray(routeSpecs) || routeSpecs.length === 0) return null;
+  const byRel = new Map(baseSpecs.map((s) => [normalizePathKey(toRelPosix(s.moduleId || '', cwd)), s]));
+  const resolved = routeSpecs.map((entry) => buildRoutedSpecEntry(byRel, entry)).filter(Boolean);
+  return resolved.length > 0 ? resolved : null;
+}
+
+function prependProjectSetupFile(project, normalized, snapshots) {
+  if (!project || !project.config) return;
+  const raw = project.config.setupFiles;
+  const prev = Array.isArray(raw) ? [...raw] : (raw ? [raw] : []);
+  snapshots.push([project.config, prev]);
+  if (!prev.some((f) => normalizePathKey(f) === normalizePathKey(normalized))) {
+    project.config.setupFiles = [normalized, ...prev];
+  }
+}
+
+function attachProbeSetupFile(vitestInstance, probeSetupFile) {
+  if (!probeSetupFile || !vitestInstance || !Array.isArray(vitestInstance.projects)) {
+    return () => {};
+  }
+  const snapshots = [];
+  const normalized = toPosix(probeSetupFile);
+  for (const project of vitestInstance.projects) {
+    prependProjectSetupFile(project, normalized, snapshots);
+  }
+  return () => {
+    for (const [cfg, prev] of snapshots) cfg.setupFiles = prev;
   };
 }
 
@@ -360,14 +581,23 @@ async function createVitestInstance(mod, msg) {
   const cli = buildCliOptions(msg);
   const viteOverrides = { server: { watch: null } };
   if (msg.workerCacheDir) viteOverrides.cacheDir = msg.workerCacheDir;
-  return await mod.createVitest('test', cli, viteOverrides, {
+  const explicitProject = Array.isArray(msg.cliOptions?.project) && msg.cliOptions.project.length > 0;
+  if (msg.pruneProjects !== false && !explicitProject && Array.isArray(msg.filters) && msg.filters.length > 0) {
+    viteOverrides.plugins = [createProjectPrunePlugin(msg.filters, () => { prunedProjects = true; })];
+  }
+  const instance = await mod.createVitest('test', cli, viteOverrides, {
     stdout: process.stderr,
     stderr: process.stderr,
   });
+  if (instance) {
+    instance.sequencer = new PreserveOrderSequencer(instance);
+  }
+  return instance;
 }
 
 async function handleInit(msg) {
   workerCwd = msg.cwd || process.cwd();
+  prunedProjects = false;
   let mod;
   try {
     mod = await loadVitestNode(workerCwd);
@@ -390,6 +620,85 @@ async function handleInit(msg) {
   }
 }
 
+function invalidateFileMapEntries(mg, invalidated) {
+  if (!(mg.fileToModulesMap instanceof Map)) return;
+  for (const [fileKey, mods] of mg.fileToModulesMap.entries()) {
+    const keyPosix = toPosix(fileKey);
+    if (keyPosix.includes('/node_modules/')) continue;
+    invalidated.add(keyPosix);
+    for (const mod of mods) mg.invalidateModule(mod);
+  }
+}
+
+function invalidateIdMapEntries(mg) {
+  if (!(mg.idToModuleMap instanceof Map)) return;
+  for (const [modId, mod] of mg.idToModuleMap.entries()) {
+    if (!toPosix(modId).includes('/node_modules/')) mg.invalidateModule(mod);
+  }
+}
+
+function invalidateGraphSourceEntries(mg, invalidated) {
+  if (!mg || typeof mg.invalidateModule !== 'function') return;
+  invalidateFileMapEntries(mg, invalidated);
+  invalidateIdMapEntries(mg);
+}
+
+function invalidateProjectSourceModules(vitestInstance) {
+  const invalidated = new Set();
+  for (const project of vitestInstance.projects || []) {
+    for (const mg of collectProjectGraphs(project)) {
+      invalidateGraphSourceEntries(mg, invalidated);
+    }
+  }
+  if (typeof vitestInstance.invalidateFile === 'function') {
+    for (const p of invalidated) vitestInstance.invalidateFile(p);
+  }
+  return Array.from(invalidated);
+}
+
+function invalidateFileItems(vitestInstance, cwd, items) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (!item) continue;
+    const candidates = collectCandidatePaths(vitestInstance, cwd, item.rel || null, item.abs || null);
+    if (candidates.length > 0) {
+      const matched = invalidateGraphPaths(vitestInstance, candidates);
+      notifyWatcherInvalidated(vitestInstance.watcher, matched);
+    }
+  }
+}
+
+function resetVitestForRetarget(vitestInstance, msg) {
+  clearWatcherSets(vitestInstance.watcher);
+  invalidateFileItems(vitestInstance, workerCwd, msg.restoreFiles);
+  notifyWatcherInvalidated(vitestInstance.watcher, invalidateProjectSourceModules(vitestInstance));
+  clearVitestState(vitestInstance.state);
+  if (typeof vitestInstance.clearSpecificationsCache === 'function') {
+    vitestInstance.clearSpecificationsCache();
+  }
+  if (vitestInstance.config) {
+    vitestInstance.config.changed = false;
+    vitestInstance.config.related = shouldAttachRelated(msg) ? [msg.relatedSource] : undefined;
+  }
+  vitestInstance.sequencer = new PreserveOrderSequencer(vitestInstance);
+}
+
+async function handleRetarget(msg) {
+  if (!vitest) return failReply(msg.id, 'error', 'Vitest not initialized');
+  try {
+    resetVitestForRetarget(vitest, msg);
+    specs = await vitest.getRelevantTestSpecifications(msg.filters || []);
+    if (specs.length === 0) {
+      const kind = prunedProjects ? 'pruned_project_miss' : 'no_specs';
+      const detail = prunedProjects ? 'Retarget filters did not match pruned inline projects' : 'No matching test specifications';
+      return failReply(msg.id, kind, detail);
+    }
+    send({ v: 1, id: msg.id, ok: true, kind: 'ready', specCount: specs.length });
+  } catch (err) {
+    failReply(msg.id, 'error', err);
+  }
+}
+
 async function handleWiden(msg) {
   if (!vitest) return failReply(msg.id, 'error', 'Vitest not initialized');
   try {
@@ -403,8 +712,8 @@ async function handleWiden(msg) {
   }
 }
 
-function sendRunResult(id, seconds, summary, dirty) {
-  send({
+function sendRunResult(id, seconds, summary, dirty, extra = {}) {
+  const payload = {
     v: 1,
     id,
     ok: true,
@@ -413,10 +722,15 @@ function sendRunResult(id, seconds, summary, dirty) {
     dirty,
     failedTests: summary.failedTests,
     totalTests: summary.totalTests,
+    executedTests: summary.executedTests ?? summary.totalTests,
     unhandledErrors: summary.unhandledErrors,
     seconds,
     outputTail: summary.outputTail,
-  });
+  };
+  if (extra.failingSpecRel) payload.failingSpecRel = extra.failingSpecRel;
+  if (extra.failingTestId) payload.failingTestId = extra.failingTestId;
+  if (extra.specDiagnostics) payload.specDiagnostics = extra.specDiagnostics;
+  send(payload);
 }
 
 function isZeroExecution(summary) {
@@ -424,25 +738,57 @@ function isZeroExecution(summary) {
   return summary.failedTests === 0 && summary.unhandledErrors === 0 && summary.exitCode === 0;
 }
 
+async function runSpecsWithFallback(runSpecs, routed, msg) {
+  const res = await vitest.runTestSpecifications(runSpecs, false);
+  const summary = summarizeRun(res, vitest);
+  const needsFullFallback = Boolean(routed)
+    && summary.executedTests === 0
+    && summary.failedTests === 0
+    && summary.unhandledErrors === 0;
+  if (!needsFullFallback) return summary;
+  const fullSpecs = resolveRoutedSpecs(specs, msg.routeSpecs.map((r) => ({ relPath: r.relPath })), workerCwd) || specs;
+  clearVitestState(vitest.state);
+  process.exitCode = 0;
+  return summarizeRun(await vitest.runTestSpecifications(fullSpecs, false), vitest);
+}
+
+function buildRunExtra(summary, routed, msg) {
+  const extra = {};
+  if (!summary.passed) {
+    const failingId = findFailingModuleId(summary.testModules);
+    if (failingId) extra.failingSpecRel = toRelPosix(failingId, workerCwd);
+    if (summary.failingTestId) extra.failingTestId = summary.failingTestId;
+    if (!routed) promoteFailingSpec(specs, summary.testModules);
+  }
+  if (msg.collectDiagnostics === true) {
+    extra.specDiagnostics = extractSpecDiagnostics(summary.testModules, workerCwd);
+    if (msg.sortShortestFirst === true) sortSpecsShortestFirst(specs, extra.specDiagnostics, workerCwd);
+  }
+  return extra;
+}
+
 async function handleRun(msg) {
   if (!vitest) return failReply(msg.id, 'error', 'Vitest not initialized');
   const t0 = performance.now();
   resetVitestBeforeRun(vitest, workerCwd, msg.mutatedFileRel || null, msg.mutatedFileAbs || null);
+  invalidateFileItems(vitest, workerCwd, msg.extraMutatedFiles);
+  const detachProbe = attachProbeSetupFile(vitest, msg.probeSetupFile || null);
+  const routed = resolveRoutedSpecs(specs, msg.routeSpecs, workerCwd);
   try {
-    const res = await vitest.runTestSpecifications(specs, false);
+    const summary = await runSpecsWithFallback(routed || specs, routed, msg);
     const seconds = (performance.now() - t0) / 1000;
-    const summary = summarizeRun(res, vitest);
     if (isZeroExecution(summary)) return failReply(msg.id, 'error', 'zero test modules executed');
-    if (!summary.passed) promoteFailingSpec(specs, summary.testModules);
-    sendRunResult(msg.id, seconds, summary, false);
+    sendRunResult(msg.id, seconds, summary, false, buildRunExtra(summary, routed, msg));
   } catch (err) {
     const seconds = (performance.now() - t0) / 1000;
     sendRunResult(
       msg.id,
       seconds,
-      { passed: false, failedTests: 0, totalTests: 0, unhandledErrors: 1, outputTail: errorText(err) },
+      { passed: false, failedTests: 0, totalTests: 0, executedTests: 0, unhandledErrors: 1, outputTail: errorText(err) },
       true,
     );
+  } finally {
+    detachProbe();
   }
 }
 
@@ -450,6 +796,8 @@ async function dispatchMessage(msg) {
   switch (msg.op) {
     case 'init':
       return handleInit(msg);
+    case 'retarget':
+      return handleRetarget(msg);
     case 'widen':
       return handleWiden(msg);
     case 'run':
@@ -507,12 +855,16 @@ if (isDirectEntry()) {
 }
 
 export {
+  PreserveOrderSequencer,
   SENTINEL,
+  attachProbeSetupFile,
   buildCliOptions,
   collectCandidatePaths,
   dispatchMessage,
   errorText,
+  extractSpecDiagnostics,
   handleInit,
+  handleRetarget,
   handleRun,
   handleWiden,
   invalidateGraphPaths,
@@ -520,13 +872,17 @@ export {
   loadVitestNode,
   processInputLine,
   promoteFailingSpec,
+  pruneInlineProjectsConfig,
   resetDriverState,
   resetVitestBeforeRun,
+  resolveRoutedSpecs,
   send,
   setExitHandler,
   setIpcWriter,
   shutdown,
+  sortSpecsShortestFirst,
   summarizeRun,
   toPosix,
+  toRelPosix,
   trimTail,
 };

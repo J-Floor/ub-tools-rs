@@ -44,6 +44,7 @@ pub(crate) const CONFIG_FILES: &[&str] = &[
 
 const DRIVER_SCRIPT: &str = include_str!("vitest_driver.mjs");
 const DRIVER_FILENAME: &str = ".mutator-vitest-driver.mjs";
+const PROBE_SETUP_FILENAME: &str = ".mutator-probe-setup.mjs";
 const NON_VITEST_RUNNERS: &[&str] = &[
     "jest",
     "mocha",
@@ -119,14 +120,58 @@ impl VitestConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TestCaseDiag {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub duration_ms: f64,
+    #[serde(default)]
+    pub hits: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SpecDiag {
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub duration_ms: f64,
+    #[serde(default)]
+    pub has_concurrent: bool,
+    #[serde(default)]
+    pub module_hits: Vec<usize>,
+    #[serde(default)]
+    pub tests: Vec<TestCaseDiag>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RouteSpec {
+    pub rel_path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub test_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetargetOutcome {
+    Ready,
+    NoSpecs,
+    PrunedProjectMiss,
+}
+
 #[derive(Debug)]
 pub(crate) enum VitestRunOutcome {
     Completed {
         passed: bool,
         seconds: f64,
         failed_tests: usize,
+        total_tests: usize,
         dirty: bool,
         output_tail: String,
+        failing_spec_rel: Option<String>,
+        spec_diagnostics: Vec<SpecDiag>,
     },
     TimedOut {
         seconds: f64,
@@ -431,7 +476,7 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     })
 }
 
-fn scope_test_importers<D: DiscoverProvider + ?Sized>(
+pub(crate) fn scope_test_importers<D: DiscoverProvider + ?Sized>(
     importers: &HashSet<String>,
     root: &Path,
     pkg_dir: &Path,
@@ -849,11 +894,121 @@ fn parse_vitest_args(args: &[String], launcher: VitestLauncher) -> Option<Vitest
     Some(cfg)
 }
 
-/// Write the embedded Vitest driver script once into `run_dir`.
-pub(crate) fn write_driver_script(run_dir: &Path) -> std::io::Result<PathBuf> {
-    let path = run_dir.join(DRIVER_FILENAME);
-    std::fs::write(&path, DRIVER_SCRIPT)?;
+pub(crate) enum RunScript {
+    Driver,
+    ProbeSetup,
+}
+
+/// Write an embedded Vitest helper script (`vitest_driver.mjs` or hit-probe setupFile) into `run_dir`.
+pub(crate) fn write_run_script(run_dir: &Path, kind: RunScript) -> std::io::Result<PathBuf> {
+    let (filename, contents) = match kind {
+        RunScript::Driver => (DRIVER_FILENAME, DRIVER_SCRIPT),
+        RunScript::ProbeSetup => (PROBE_SETUP_FILENAME, crate::probe::PROBE_SETUP_SCRIPT),
+    };
+    let path = run_dir.join(filename);
+    std::fs::write(&path, contents)?;
     Ok(path)
+}
+
+static RESOLVED_NODE_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn read_vite_plus_data_dir(shim_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(shim_path.with_extension("shim")).ok()?;
+    if !text.contains("vite-plus-shim") {
+        return None;
+    }
+    text.lines()
+        .find_map(|line| line.strip_prefix("data="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn lookup_cache_entry<'a>(entries: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
+    if let Some(found) = entries.get(key) {
+        return Some(found);
+    }
+    #[cfg(windows)]
+    {
+        entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn find_cached_node_version(data_dir: &Path, work_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join("cache").join("resolve_cache.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let entries = val.get("entries")?.as_object()?;
+    let mut cur = Some(resolve_path(work_dir));
+    while let Some(dir) = cur {
+        let key = dir.to_string_lossy();
+        if let Some(ver) = lookup_cache_entry(entries, key.as_ref())
+            .and_then(|e| e.get("version"))
+            .and_then(Value::as_str)
+        {
+            return Some(ver.to_string());
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn resolve_vite_plus_shim_fast(shim_path: &Path, work_dir: &Path) -> Option<PathBuf> {
+    let data_dir = read_vite_plus_data_dir(shim_path)?;
+    let ver = find_cached_node_version(&data_dir, work_dir)?;
+    let node_rel = if cfg!(windows) {
+        PathBuf::from("js_runtime").join("node").join(&ver).join("node.exe")
+    } else {
+        PathBuf::from("js_runtime").join("node").join(&ver).join("bin").join("node")
+    };
+    let candidate = data_dir.join(node_rel);
+    candidate.is_file().then_some(candidate)
+}
+
+fn probe_node_exec_path(shim_path: &Path, work_dir: &Path) -> Option<PathBuf> {
+    let output = ProcessCommand::new(shim_path)
+        .args(["-p", "process.execPath"])
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(output.stdout).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = PathBuf::from(trimmed);
+    resolved.is_file().then_some(resolved)
+}
+
+/// Resolve the underlying real `node` binary, bypassing multi-layer shims (`vite-plus/bin/node.exe -> vp.exe -> node`).
+pub(crate) fn resolve_node_binary(work_dir: &Path) -> Option<PathBuf> {
+    let shim = which_program("node", work_dir)?;
+    if let Ok(guard) = RESOLVED_NODE_CACHE.lock()
+        && let Some(cached) = guard.get(&shim)
+        && cached.is_file()
+    {
+        return Some(cached.clone());
+    }
+    let resolved = resolve_vite_plus_shim_fast(&shim, work_dir)
+        .or_else(|| probe_node_exec_path(&shim, work_dir))
+        .unwrap_or_else(|| shim.clone());
+    if let Ok(mut guard) = RESOLVED_NODE_CACHE.lock() {
+        guard.insert(shim, resolved.clone());
+    }
+    Some(resolved)
 }
 
 #[derive(Debug, Serialize)]
@@ -893,7 +1048,26 @@ struct InitRequest<'a> {
     worker_cache_dir: &'a str,
     filters: &'a [String],
     related_source: Option<&'a str>,
+    prune_projects: bool,
     cli_options: DriverCliOptions<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreFileEntry {
+    rel: String,
+    abs: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetargetRequest<'a> {
+    v: u32,
+    id: u64,
+    op: &'static str,
+    filters: &'a [String],
+    related_source: Option<&'a str>,
+    restore_files: Vec<RestoreFileEntry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -912,6 +1086,16 @@ struct RunRequest<'a> {
     op: &'static str,
     mutated_file_rel: Option<&'a str>,
     mutated_file_abs: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    extra_mutated_files: Vec<RestoreFileEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_setup_file: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    collect_diagnostics: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sort_shortest_first: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_specs: Option<&'a [RouteSpec]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -929,9 +1113,15 @@ struct DriverReply {
     #[serde(default)]
     failed_tests: usize,
     #[serde(default)]
+    total_tests: usize,
+    #[serde(default)]
     seconds: f64,
     #[serde(default)]
     output_tail: String,
+    #[serde(default)]
+    failing_spec_rel: Option<String>,
+    #[serde(default)]
+    spec_diagnostics: Vec<SpecDiag>,
 }
 
 #[derive(Clone, Default)]
@@ -975,7 +1165,29 @@ pub(crate) struct VitestWorker {
     alive: bool,
 }
 
+pub(crate) struct WorkerSpawnSpec<'a> {
+    pub driver_path: &'a Path,
+    pub worker_root: &'a Path,
+    pub work_dir: &'a Path,
+    pub config: &'a VitestConfig,
+    pub boot_timeout: f64,
+    pub verbose: bool,
+    pub prune_projects: bool,
+}
+
+struct RunOnceArgs<'a> {
+    mutated_file_rel: Option<&'a str>,
+    mutated_file_abs: Option<&'a Path>,
+    extra_mutated_files: &'a [(String, PathBuf)],
+    timeout: Option<f64>,
+    probe_setup_file: Option<&'a Path>,
+    collect_diagnostics: bool,
+    sort_shortest_first: bool,
+    route_specs: Option<&'a [RouteSpec]>,
+}
+
 impl VitestWorker {
+    #[cfg(test)]
     pub(crate) fn spawn(
         driver_path: &Path,
         worker_root: &Path,
@@ -984,11 +1196,29 @@ impl VitestWorker {
         boot_timeout: f64,
         verbose: bool,
     ) -> Result<SpawnOutcome, VitestDriverError> {
-        let worker = Self::spawn_process(driver_path, work_dir, verbose)?;
-        let cache_dir = worker_root.join(".mutator-vite-cache");
-        let work_dir_posix = work_dir.to_string_lossy().replace('\\', "/");
+        Self::spawn_with_spec(&WorkerSpawnSpec {
+            driver_path,
+            worker_root,
+            work_dir,
+            config,
+            boot_timeout,
+            verbose,
+            prune_projects: true,
+        })
+    }
+
+    pub(crate) fn spawn_with_spec(spec: &WorkerSpawnSpec<'_>) -> Result<SpawnOutcome, VitestDriverError> {
+        let worker = Self::spawn_process(spec.driver_path, spec.work_dir, spec.verbose)?;
+        let cache_dir = spec.worker_root.join(".mutator-vite-cache");
+        let work_dir_posix = spec.work_dir.to_string_lossy().replace('\\', "/");
         let cache_dir_posix = cache_dir.to_string_lossy().replace('\\', "/");
-        worker.init_session(&work_dir_posix, &cache_dir_posix, config, boot_timeout)
+        worker.init_session(
+            &work_dir_posix,
+            &cache_dir_posix,
+            spec.config,
+            spec.boot_timeout,
+            spec.prune_projects,
+        )
     }
 
     fn spawn_process(
@@ -996,7 +1226,7 @@ impl VitestWorker {
         work_dir: &Path,
         verbose: bool,
     ) -> Result<Self, VitestDriverError> {
-        let node_bin = which_program("node", work_dir)
+        let node_bin = resolve_node_binary(work_dir)
             .ok_or_else(|| VitestDriverError::SpawnFailed("node executable not found".into()))?;
         let sentinel = format!("__MUTATOR_VITEST_{}__ ", uuid::Uuid::new_v4().simple());
         if verbose {
@@ -1049,6 +1279,7 @@ impl VitestWorker {
         cache_dir_posix: &str,
         config: &VitestConfig,
         boot_timeout: f64,
+        prune_projects: bool,
     ) -> Result<SpawnOutcome, VitestDriverError> {
         let id = self.alloc_id();
         let req = InitRequest {
@@ -1059,6 +1290,7 @@ impl VitestWorker {
             worker_cache_dir: cache_dir_posix,
             filters: &config.test_filters,
             related_source: config.related_source.as_deref(),
+            prune_projects,
             cli_options: DriverCliOptions {
                 config: config.config_file.as_deref(),
                 project: &config.projects,
@@ -1100,6 +1332,68 @@ impl VitestWorker {
         }
     }
 
+    fn interpret_retarget_reply(
+        &mut self,
+        reply: Result<Option<DriverReply>, VitestDriverError>,
+        timeout: f64,
+    ) -> Result<RetargetOutcome, VitestDriverError> {
+        match reply {
+            Ok(Some(r)) if r.ok && r.kind == "ready" => Ok(RetargetOutcome::Ready),
+            Ok(Some(r)) if r.kind == "no_specs" => Ok(RetargetOutcome::NoSpecs),
+            Ok(Some(r)) if r.kind == "pruned_project_miss" => {
+                Ok(RetargetOutcome::PrunedProjectMiss)
+            }
+            Ok(Some(r)) => Err(VitestDriverError::InitFailed {
+                reason: non_empty_or(r.error, || "retarget failed".into()),
+                output_tail: self.tail.snapshot_tail(4096),
+            }),
+            Ok(None) => {
+                self.kill_and_reap();
+                Err(VitestDriverError::BootTimeout { seconds: timeout })
+            }
+            Err(err) => {
+                self.kill_and_reap();
+                Err(err)
+            }
+        }
+    }
+
+    /// Retarget an already-booted Vitest worker to a new set of filters/source file without restarting Node/Vite.
+    pub(crate) fn retarget(
+        &mut self,
+        config: &VitestConfig,
+        restore_files: &[(String, PathBuf)],
+        timeout: f64,
+    ) -> Result<RetargetOutcome, VitestDriverError> {
+        if !self.alive {
+            return Err(VitestDriverError::ProcessExitedEarly {
+                code: None,
+                output_tail: self.tail.snapshot_tail(4096),
+            });
+        }
+        let id = self.alloc_id();
+        let req = RetargetRequest {
+            v: 1,
+            id,
+            op: "retarget",
+            filters: &config.test_filters,
+            related_source: config.related_source.as_deref(),
+            restore_files: restore_files
+                .iter()
+                .map(|(rel, abs)| RestoreFileEntry {
+                    rel: rel.clone(),
+                    abs: abs.to_string_lossy().replace('\\', "/"),
+                })
+                .collect(),
+        };
+        if let Err(err) = self.write_json_line(&req) {
+            self.kill_and_reap();
+            return Err(err);
+        }
+        let reply = self.recv_reply(id, Some(timeout));
+        self.interpret_retarget_reply(reply, timeout)
+    }
+
     pub(crate) fn widen_to_unfiltered(&mut self, timeout: f64) -> Result<(), VitestDriverError> {
         let id = self.alloc_id();
         let req = SimpleOpRequest { v: 1, id, op: "widen" };
@@ -1117,55 +1411,117 @@ impl VitestWorker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn run_baseline(
         &mut self,
         timeout: Option<f64>,
     ) -> Result<VitestRunOutcome, VitestDriverError> {
-        self.run_once(None, None, timeout)
+        self.run_once(RunOnceArgs {
+            mutated_file_rel: None,
+            mutated_file_abs: None,
+            extra_mutated_files: &[],
+            timeout,
+            probe_setup_file: None,
+            collect_diagnostics: false,
+            sort_shortest_first: false,
+            route_specs: None,
+        })
     }
 
+    pub(crate) fn run_baseline_probed(
+        &mut self,
+        mutated_file_rel: Option<&str>,
+        mutated_file_abs: Option<&Path>,
+        extra_mutated_files: &[(String, PathBuf)],
+        timeout: Option<f64>,
+        probe_setup_file: Option<&Path>,
+    ) -> Result<VitestRunOutcome, VitestDriverError> {
+        self.run_once(RunOnceArgs {
+            mutated_file_rel,
+            mutated_file_abs,
+            extra_mutated_files,
+            timeout,
+            probe_setup_file,
+            collect_diagnostics: true,
+            sort_shortest_first: true,
+            route_specs: None,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn run_mutant(
         &mut self,
         mutated_file_rel: &str,
         mutated_file_abs: &Path,
         timeout: f64,
     ) -> Result<VitestRunOutcome, VitestDriverError> {
-        self.run_once(Some(mutated_file_rel), Some(mutated_file_abs), Some(timeout))
+        self.run_mutant_routed(mutated_file_rel, mutated_file_abs, timeout, None)
     }
 
-    fn run_once(
+    pub(crate) fn run_mutant_routed(
         &mut self,
-        mutated_file_rel: Option<&str>,
-        mutated_file_abs: Option<&Path>,
-        timeout: Option<f64>,
+        mutated_file_rel: &str,
+        mutated_file_abs: &Path,
+        timeout: f64,
+        route_specs: Option<&[RouteSpec]>,
     ) -> Result<VitestRunOutcome, VitestDriverError> {
+        self.run_once(RunOnceArgs {
+            mutated_file_rel: Some(mutated_file_rel),
+            mutated_file_abs: Some(mutated_file_abs),
+            extra_mutated_files: &[],
+            timeout: Some(timeout),
+            probe_setup_file: None,
+            collect_diagnostics: false,
+            sort_shortest_first: false,
+            route_specs,
+        })
+    }
+
+    fn run_once(&mut self, args: RunOnceArgs<'_>) -> Result<VitestRunOutcome, VitestDriverError> {
         if !self.alive {
             return Err(VitestDriverError::ProcessExitedEarly {
                 code: None,
                 output_tail: self.tail.snapshot_tail(4096),
             });
         }
-        let abs_posix = mutated_file_abs.map(|p| p.to_string_lossy().replace('\\', "/"));
+        let abs_posix = args.mutated_file_abs.map(|p| p.to_string_lossy().replace('\\', "/"));
+        let probe_posix = args.probe_setup_file.map(|p| p.to_string_lossy().replace('\\', "/"));
+        let extra_entries: Vec<RestoreFileEntry> = args
+            .extra_mutated_files
+            .iter()
+            .map(|(rel, abs)| RestoreFileEntry {
+                rel: rel.clone(),
+                abs: abs.to_string_lossy().replace('\\', "/"),
+            })
+            .collect();
         let id = self.alloc_id();
         let req = RunRequest {
             v: 1,
             id,
             op: "run",
-            mutated_file_rel,
+            mutated_file_rel: args.mutated_file_rel,
             mutated_file_abs: abs_posix.as_deref(),
+            extra_mutated_files: extra_entries,
+            probe_setup_file: probe_posix.as_deref(),
+            collect_diagnostics: args.collect_diagnostics,
+            sort_shortest_first: args.sort_shortest_first,
+            route_specs: args.route_specs,
         };
         if let Err(err) = self.write_json_line(&req) {
             self.kill_and_reap();
             return Err(err);
         }
         let started = Instant::now();
-        match self.recv_reply(id, timeout) {
+        match self.recv_reply(id, args.timeout) {
             Ok(Some(reply)) if reply.ok && reply.kind == "result" => Ok(VitestRunOutcome::Completed {
                 passed: reply.passed,
                 seconds: reply.seconds.max(0.0),
                 failed_tests: reply.failed_tests,
+                total_tests: reply.total_tests,
                 dirty: reply.dirty,
                 output_tail: non_empty_or(reply.output_tail, || self.tail.snapshot_tail(4096)),
+                failing_spec_rel: reply.failing_spec_rel,
+                spec_diagnostics: reply.spec_diagnostics,
             }),
             Ok(Some(reply)) => Err(VitestDriverError::ProtocolError {
                 detail: non_empty_or(reply.error, || format!("unexpected driver reply kind={}", reply.kind)),
@@ -2112,5 +2468,65 @@ readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }}).on('li
         assert!(!kill_worker.alive);
 
         let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn resolve_node_binary_bypasses_vite_plus_shim_fast_and_on_host() {
+        // 1. Synthetic vite-plus shim layout (zero-spawn fast path)
+        let tmp = temp_dir("vp_shim_fast");
+        let vp_data = tmp.join("vp");
+        let bin_dir = vp_data.join("bin");
+        let cache_dir = vp_data.join("cache");
+        let work = tmp.join("repo").join("target").join("mutation-workers").join("run-active").join("worker-0");
+        let real_node = if cfg!(windows) {
+            vp_data.join("js_runtime").join("node").join("26.15.0").join("node.exe")
+        } else {
+            vp_data.join("js_runtime").join("node").join("26.15.0").join("bin").join("node")
+        };
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(real_node.parent().unwrap()).unwrap();
+        let shim_exe = if cfg!(windows) {
+            bin_dir.join("node.exe")
+        } else {
+            bin_dir.join("node")
+        };
+        std::fs::write(&shim_exe, b"shim").unwrap();
+        std::fs::write(&real_node, b"real").unwrap();
+        std::fs::write(
+            shim_exe.with_extension("shim"),
+            format!("vite-plus-shim-v1\nlayout=single-root\ndata={}\n", vp_data.display()),
+        )
+        .unwrap();
+        let repo_root = resolve_path(&tmp.join("repo"));
+        std::fs::write(
+            cache_dir.join("resolve_cache.json"),
+            serde_json::json!({
+                "version": 2,
+                "entries": {
+                    repo_root.to_string_lossy().to_string(): { "version": "26.15.0" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let resolved = resolve_vite_plus_shim_fast(&shim_exe, &work)
+            .expect("should resolve vite-plus shim via ancestor repo entry");
+        assert_eq!(resolved, real_node);
+
+        // 2. Host resolution: bypassed binary must exist and differ from vite-plus/bin shim when vp is active.
+        if let Some(host_real) = resolve_node_binary(&tmp) {
+            assert!(host_real.is_file());
+            let low = host_real.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                !low.contains("vite-plus\\bin\\node.exe") && !low.contains("vite-plus/bin/node"),
+                "expected resolved real node binary, still got shim: {}",
+                host_real.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

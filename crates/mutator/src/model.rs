@@ -50,15 +50,17 @@ pub struct FormResult {
     #[serde(default)]
     pub survived: usize,
     #[serde(default)]
+    pub timeout: usize,
+    #[serde(default)]
     pub uncovered: usize,
     #[serde(default)]
     pub sites: usize,
 }
 
 impl FormResult {
-    /// Killed fraction among executed mutants, or `None` when none executed.
+    /// Killed fraction among executed mutants (`killed + survived + timeout`), or `None` when none executed.
     pub fn score(&self) -> Option<f64> {
-        let executed = self.killed + self.survived;
+        let executed = self.killed + self.survived + self.timeout;
         if executed == 0 {
             None
         } else {
@@ -98,6 +100,8 @@ pub struct RunResult {
     #[serde(default)]
     pub executed_survived: usize,
     #[serde(default)]
+    pub executed_timeout: usize,
+    #[serde(default)]
     pub baseline_failed: bool,
     #[serde(default)]
     pub baseline_message: String,
@@ -124,7 +128,7 @@ pub struct ScanSite {
     pub covered: Option<bool>,
 }
 
-/// One mutation site annotated with its run outcome status (`"killed"`, `"survived"`, `"uncovered"`, or `None`).
+/// One mutation site annotated with its run outcome status (`"killed"`, `"survived"`, `"timeout"`, `"uncovered"`, or `None`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutateSite {
     #[serde(flatten)]
@@ -155,6 +159,7 @@ mod tests {
             digest: "d".to_string(),
             killed,
             survived,
+            timeout: 0,
             uncovered: 0,
             sites: killed + survived,
         }
@@ -182,6 +187,9 @@ mod tests {
         assert_eq!(sample_form(1, 1).score(), Some(0.5));
         assert_eq!(sample_form(0, 0).score(), None);
         assert_eq!(sample_form(1, 0).score(), Some(1.0));
+        let mut timed_out = sample_form(1, 0);
+        timed_out.timeout = 1;
+        assert_eq!(timed_out.score(), Some(0.5));
         assert_eq!(sample_site(">", ">=").description(), "> -> >=");
         assert_eq!(sample_site("not", "").description(), "delete not");
     }

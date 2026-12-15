@@ -5,12 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  PreserveOrderSequencer,
   SENTINEL,
+  attachProbeSetupFile,
   buildCliOptions,
   collectCandidatePaths,
   dispatchMessage,
   errorText,
+  extractSpecDiagnostics,
   handleInit,
+  handleRetarget,
   handleRun,
   handleWiden,
   invalidateGraphPaths,
@@ -18,14 +22,18 @@ import {
   loadVitestNode,
   processInputLine,
   promoteFailingSpec,
+  pruneInlineProjectsConfig,
   resetDriverState,
   resetVitestBeforeRun,
+  resolveRoutedSpecs,
   send,
   setExitHandler,
   setIpcWriter,
   shutdown,
+  sortSpecsShortestFirst,
   summarizeRun,
   toPosix,
+  toRelPosix,
   trimTail,
 } from '../src/vitest_driver.mjs';
 
@@ -107,6 +115,8 @@ test('buildCliOptions maps defaults, optional, boolean, and related fields', () 
   assert.equal(full.fileParallelism, false);
   assert.equal(full.ui, false);
   assert.equal(full.open, false);
+  assert.equal(full.sharedViteServer, true);
+  assert.equal(full.sequence.sequencer, PreserveOrderSequencer);
   assert.deepEqual(full.coverage, { enabled: false });
   assert.equal(typeof full.reporters[0].onInit, 'function');
   full.reporters[0].onInit();
@@ -655,4 +665,223 @@ test('IPC handlers cover init, widen, run, processInputLine, and shutdown', asyn
   resetDriverState();
   fs.rmSync(tmp, { recursive: true, force: true });
   fs.rmSync(tmp2, { recursive: true, force: true });
+});
+
+test('production driver features: PreserveOrderSequencer, sharedViteServer, inline project pruning, probe setupFile, routeSpecs, and retarget', async () => {
+  // Verify inline project pruning matches globs/excludes and preserves Vite plugins untouched.
+  const cfg = {
+    plugins: ['vue', 'tailwindcss', 'vue-router'],
+    test: {
+      projects: [
+        {
+          extends: true,
+          test: {
+            name: 'default',
+            include: ['src/**/*.spec.{ts,tsx}'],
+            exclude: ['src/domain/**/*.spec.{ts,tsx}', 'src/excl.spec.ts'],
+          },
+        },
+        {
+          extends: true,
+          test: {
+            name: 'non-isolated-node',
+            include: ['src/domain/**/*.spec.{ts,tsx}'],
+            exclude: ['src/excl.spec.ts'],
+          },
+        },
+        {
+          extends: true,
+          test: {
+            name: 'exclusive',
+            include: ['src/excl.spec.ts'],
+          },
+        },
+      ],
+    },
+  };
+  assert.equal(pruneInlineProjectsConfig(cfg, ['src/renderer/foo.spec.ts']), true);
+  assert.deepEqual(cfg.test.projects.map((p) => p.test.name), ['default']);
+  assert.deepEqual(cfg.plugins, ['vue', 'tailwindcss', 'vue-router']);
+  // Non-concrete substring filter must NOT prune.
+  const cfgSub = { test: { projects: [{ test: { include: ['src/**/*.spec.ts'] } }, { test: { include: ['tests/**/*.spec.ts'] } }] } };
+  assert.equal(pruneInlineProjectsConfig(cfgSub, ['foo']), false);
+  assert.equal(cfgSub.test.projects.length, 2);
+
+  resetDriverState();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vd_spike_cd_'));
+  const cwd = path.join(tmp, 'worker-0');
+  fs.mkdirSync(path.join(cwd, 'node_modules', 'vitest'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: 'spike-test', type: 'module' }));
+  fs.writeFileSync(
+    path.join(cwd, 'node_modules', 'vitest', 'package.json'),
+    JSON.stringify({ name: 'vitest', type: 'module', exports: { './node': './node.mjs' } }),
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'node_modules', 'vitest', 'node.mjs'),
+    `
+    export const calls = { runSpecs: [], setupFilesDuringRun: [], invalidated: [], clearedSpecCache: 0 };
+    export async function createVitest(mode, cli) {
+      const proj = {
+        config: { setupFiles: ['tests/setup/node-runtime.ts'] },
+        createSpecification(moduleId, opts) {
+          return { moduleId, project: proj, testIds: opts?.testIds || [] };
+        },
+        vite: {
+          moduleGraph: {
+            getModulesByFile: () => null,
+            invalidateModule: () => {},
+          },
+        },
+      };
+      const baseSpecs = [
+        { moduleId: ${JSON.stringify(toPosix(path.join(cwd, 'slow.spec.ts')))}, project: proj },
+        { moduleId: ${JSON.stringify(toPosix(path.join(cwd, 'fast.spec.ts')))}, project: proj },
+      ];
+      return {
+        config: { root: ${JSON.stringify(toPosix(cwd))}, related: cli.related, changed: false },
+        projects: [proj],
+        sequencer: null,
+        state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+        watcher: { changedTests: new Set(), invalidates: new Set(), handleFileChanged() {} },
+        invalidateFile(p) { calls.invalidated.push(p); },
+        clearSpecificationsCache() { calls.clearedSpecCache += 1; },
+        async getRelevantTestSpecifications(filters) {
+          if (filters.includes('only-fast.spec.ts')) return [baseSpecs[1]];
+          return [...baseSpecs];
+        },
+        async runTestSpecifications(specList) {
+          calls.runSpecs.push(specList.map((s) => ({ id: s.moduleId, testIds: s.testIds || [] })));
+          calls.setupFilesDuringRun.push([...proj.config.setupFiles]);
+          const first = specList[0];
+          // Simulate zero-executed fallback when testIds === ['stale-id']
+          if (first.testIds && first.testIds[0] === 'stale-id') {
+            return {
+              testModules: [{
+                moduleId: first.moduleId,
+                ok: () => true,
+                errors: () => [],
+                children: { allTests: () => [{ id: 'f_0', name: 't0', result: () => ({ state: 'skipped' }) }] },
+              }],
+              unhandledErrors: [],
+            };
+          }
+          return {
+            testModules: specList.map((s) => {
+              const isSlow = s.moduleId.endsWith('slow.spec.ts');
+              return {
+                moduleId: s.moduleId,
+                ok: () => true,
+                errors: () => [],
+                diagnostic: () => ({ duration: isSlow ? 400 : 15, collectDuration: 5, setupDuration: 5 }),
+                children: {
+                  allTests: () => [
+                    {
+                      id: isSlow ? 's_0' : 'f_0',
+                      fullName: isSlow ? 'slow > t0' : 'fast > t0',
+                      options: { concurrent: false },
+                      diagnostic: () => ({ duration: isSlow ? 390 : 10 }),
+                      meta: () => ({ __mutHits: isSlow ? [1] : [0], __mutModuleHits: [] }),
+                      result: () => ({ state: 'passed' }),
+                    },
+                  ],
+                },
+              };
+            }),
+            unhandledErrors: [],
+          };
+        },
+        async close() {},
+      };
+    }
+    `,
+  );
+
+  // Verify PreserveOrderSequencer keeps exact order.
+  const seq = new PreserveOrderSequencer({});
+  assert.deepEqual(await seq.sort(['a', 'b', 'c']), ['a', 'b', 'c']);
+  assert.deepEqual(await seq.shard(['a', 'b']), ['a', 'b']);
+
+  // Verify buildCliOptions enables sharedViteServer and PreserveOrderSequencer by default.
+  const cli = buildCliOptions({});
+  assert.equal(cli.sharedViteServer, true);
+  assert.equal(cli.fsModuleCache, false);
+  assert.equal(cli.sequence.sequencer, PreserveOrderSequencer);
+
+  const readReplies = captureIpc();
+  await handleInit({
+    id: 1,
+    op: 'init',
+    cwd,
+    filters: [],
+    pruneProjects: true,
+    cliOptions: {},
+  });
+
+  // Baseline run with probe setupFile + extraMutatedFiles + diagnostics + shortest-first sort.
+  const probePath = path.join(tmp, '.mutator-probe-setup.mjs');
+  await handleRun({
+    id: 2,
+    op: 'run',
+    probeSetupFile: probePath,
+    extraMutatedFiles: [{ rel: 'src/b.ts', abs: path.join(cwd, 'src/b.ts') }],
+    collectDiagnostics: true,
+    sortShortestFirst: true,
+  });
+
+  // Routed run targeting fast.spec.ts with testIds: ['f_0'].
+  await handleRun({
+    id: 3,
+    op: 'run',
+    mutatedFileRel: 'src/a.ts',
+    routeSpecs: [{ relPath: 'fast.spec.ts', testIds: ['f_0'] }],
+  });
+
+  // Routed run with stale testId triggers soundness fallback to full spec!
+  await handleRun({
+    id: 4,
+    op: 'run',
+    mutatedFileRel: 'src/a.ts',
+    routeSpecs: [{ relPath: 'fast.spec.ts', testIds: ['stale-id'] }],
+  });
+
+  // Retarget to a new file without closing Vitest!
+  await handleRetarget({
+    id: 5,
+    op: 'retarget',
+    filters: ['only-fast.spec.ts'],
+    restoreFiles: [{ rel: 'src/a.ts', abs: path.join(cwd, 'src/a.ts') }],
+  });
+
+  const replies = readReplies();
+  const byId = new Map(replies.map((r) => [r.id, r]));
+  assert.deepEqual(byId.get(1), { v: 1, id: 1, ok: true, kind: 'ready', specCount: 2 });
+
+  const base = byId.get(2);
+  assert.equal(base.passed, true);
+  assert.equal(base.specDiagnostics.length, 2);
+  assert.deepEqual(base.specDiagnostics[1].tests[0].hits, [0]);
+
+  const vMod = await loadVitestNode(cwd);
+  // During baseline run, probe setupFile was prepended; during mutant run 3, original setupFiles was restored!
+  assert.equal(vMod.calls.setupFilesDuringRun[0].length, 2);
+  assert.equal(vMod.calls.setupFilesDuringRun[0][0], toPosix(probePath));
+  assert.deepEqual(vMod.calls.setupFilesDuringRun[1], ['tests/setup/node-runtime.ts']);
+  assert.ok(vMod.calls.invalidated.some((p) => p.endsWith('src/b.ts')));
+
+  // Run 3 passed testIds: ['f_0'] to fast.spec.ts!
+  assert.deepEqual(vMod.calls.runSpecs[1][0].testIds, ['f_0']);
+
+  // Run 4 saw 0 executed tests on 'stale-id' and automatically re-ran full spec (testIds: [])!
+  assert.deepEqual(vMod.calls.runSpecs[2][0].testIds, ['stale-id']);
+  assert.deepEqual(vMod.calls.runSpecs[3][0].testIds, []);
+  assert.equal(byId.get(4).passed, true);
+
+  // Retarget cleared spec cache, invalidated restored src/a.ts, and narrowed to 1 spec!
+  assert.equal(vMod.calls.clearedSpecCache, 1);
+  assert.ok(vMod.calls.invalidated.some((p) => p.endsWith('src/a.ts')));
+  assert.deepEqual(byId.get(5), { v: 1, id: 5, ok: true, kind: 'ready', specCount: 1 });
+
+  setIpcWriter();
+  resetDriverState();
+  fs.rmSync(tmp, { recursive: true, force: true });
 });

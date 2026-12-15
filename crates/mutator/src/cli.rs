@@ -13,12 +13,14 @@ use ub_runtime::{ChangedLines, FileStamp, ManifestStampCache};
 
 use crate::cache::{CachedSites, SiteCache, file_stamp, repo_cache_path};
 use crate::engine::{
-    BaselineCache, EngineProvider, MutateOptions, ScanOptions, mutate_file_cached_with_context,
-    restore_backups, scan_file_cached_with_history, scan_file_resolved_with_history,
+    BaselineCache, EngineProvider, MutateOptions, ScanOptions, coverage_map,
+    mutate_file_cached_with_context, restore_backups, scan_file_cached_with_history,
+    scan_file_resolved_with_history, select_sites,
 };
 use crate::metrics::{HistoryIndex, source_key_resolved};
 use crate::model::{FormResult, History, MutateSite, RunResult, ScanFileData, Site, SkippedFile};
 use crate::path_util::{resolve_path, to_posix};
+use crate::probe::BatchProbeTarget;
 use crate::report::{
     MutateReport, format_mutate_json, format_results, format_scan, format_scan_json,
     format_site_log,
@@ -96,6 +98,9 @@ Options:
                                 seconds.
   --no-persistent-runner        Disable persistent Vitest worker reuse and run
                                 one subprocess per mutant.
+  --full-graph                  Escalate surviving JS/TS/Vue mutants across the
+                                full unbounded transitive import graph (default
+                                caps auto-discovery at depth <= 2).
   --mutation-warning <number>   Warn when a file selects more covered sites
                                 than this. Default: 50.
   --max-workers <number>        Run at most this many mutants of one file at
@@ -132,8 +137,8 @@ interrupted older run is restored before a non-scan run.
 Exit codes:
   0  every executed mutant was killed, or there was nothing to run
   1  usage error
-  2  baseline tests failed
-  3  at least one mutant survived
+  2  baseline tests failed (or --timeout is unsafe vs measured baseline)
+  3  at least one mutant survived or timed out
 
 Coverage, when it is produced, uses the same commands as crapper:
   Clojure      clj -M:cov --lcov
@@ -199,6 +204,7 @@ pub struct Options {
     pub timeout_factor: f64,
     pub timeout: Option<f64>,
     pub no_persistent_runner: bool,
+    pub full_graph: bool,
     pub mutation_warning: i64,
     pub max_workers: Option<usize>,
     pub changed: bool,
@@ -232,6 +238,7 @@ impl Default for Options {
             timeout_factor: 10.0,
             timeout: None,
             no_persistent_runner: false,
+            full_graph: false,
             mutation_warning: 50,
             max_workers: None,
             changed: false,
@@ -433,6 +440,7 @@ fn parse_mutation_warning(raw: &str) -> Result<i64, String> {
 fn apply_cli_mode_flag(options: &mut Options, arg: &str) -> bool {
     match arg {
         "--no-persistent-runner" => options.no_persistent_runner = true,
+        "--full-graph" => options.full_graph = true,
         "--no-coverage" => options.no_coverage = true,
         "--use-existing-coverage" | "--reuse-coverage" => options.use_existing_coverage = true,
         "--scan" => options.scan = true,
@@ -1189,8 +1197,10 @@ struct MutateAccumulator {
     skipped: Vec<SkippedFile>,
     executed_killed: usize,
     executed_survived: usize,
+    executed_timeout: usize,
     baseline_failed: bool,
     survived: bool,
+    timed_out: bool,
 }
 
 fn should_keep_site(
@@ -1247,7 +1257,10 @@ fn extend_scoped_forms(
         return;
     };
     acc_forms.extend(forms.into_iter().filter(|f| {
-        f.killed > 0 || f.survived > 0 || scoped.contains(&(f.namespace.clone(), f.id.clone()))
+        f.killed > 0
+            || f.survived > 0
+            || f.timeout > 0
+            || scoped.contains(&(f.namespace.clone(), f.id.clone()))
     }));
 }
 
@@ -1288,17 +1301,21 @@ fn record_result(
     if result.forms.iter().any(|f| f.survived > 0) {
         acc.survived = true;
     }
+    if result.executed_timeout > 0 || result.forms.iter().any(|f| f.timeout > 0) {
+        acc.timed_out = true;
+    }
     acc.executed_killed += result.executed_killed;
     acc.executed_survived += result.executed_survived;
+    acc.executed_timeout += result.executed_timeout;
     extend_scoped_forms(result.forms, scoped_forms.as_ref(), &mut acc.forms);
     acc.written.extend(result.written);
 }
 
-fn finish(baseline_failed: bool, survived: bool) -> i32 {
+fn finish(baseline_failed: bool, survived: bool, timed_out: bool) -> i32 {
     if baseline_failed {
         return 2;
     }
-    if survived {
+    if survived || timed_out {
         return 3;
     }
     0
@@ -1388,6 +1405,7 @@ fn mutate_single_file<P: CliProvider + Sync>(
         } else {
             PersistentRunnerMode::Auto
         },
+        full_graph: options.full_graph,
         mutation_warning: options.mutation_warning,
         max_workers: options.max_workers,
         xcode_scheme: options.xcode_scheme.as_deref(),
@@ -1419,6 +1437,7 @@ fn emit_mutate_output(options: &Options, acc: &MutateAccumulator) {
             skipped: &acc.skipped,
             executed_killed: acc.executed_killed,
             executed_survived: acc.executed_survived,
+            executed_timeout: acc.executed_timeout,
             baseline_failed: acc.baseline_failed,
             scoped: options.lines.is_some() || options.changed_lines,
         };
@@ -1474,28 +1493,121 @@ fn log_survived_summary(
     );
 }
 
+fn format_timeout_summary(
+    run_timeout: usize,
+    total_killed: usize,
+    total_survived: usize,
+    total_timeout: usize,
+    total_uncovered: usize,
+) -> String {
+    let count = if run_timeout > 0 { run_timeout } else { total_timeout };
+    let word = mutant_word(count);
+    format!(
+        "[mutator] FAIL (exit 3): {count} {word} timed out (killed={total_killed}, survived={total_survived}, timeout={total_timeout}, uncovered={total_uncovered}). Raise --timeout or investigate hanging mutants."
+    )
+}
+
+fn format_pass_summary(
+    run_killed: usize,
+    total_killed: usize,
+    total_uncovered: usize,
+) -> String {
+    let carried_killed = total_killed.saturating_sub(run_killed);
+    if total_killed == 0 && total_uncovered > 0 {
+        format!(
+            "[mutator] WARN (exit 0): 0 mutants executed ({total_uncovered} uncovered). Generate coverage or pass --no-coverage before treating as PASS."
+        )
+    } else if run_killed > 0 && carried_killed > 0 {
+        format!(
+            "[mutator] PASS (exit 0): all {total_killed} tested mutants killed (this run: killed={run_killed}; carried-forward: killed={carried_killed}; uncovered={total_uncovered})."
+        )
+    } else if total_killed > 0 {
+        let word = mutant_word(total_killed);
+        format!(
+            "[mutator] PASS (exit 0): all {total_killed} tested {word} killed (uncovered={total_uncovered})."
+        )
+    } else {
+        "[mutator] INFO (exit 0): 0 mutation sites executed.".to_string()
+    }
+}
+
 fn log_mutate_summary(acc: &MutateAccumulator) {
-    let run_killed = acc.executed_killed;
-    let run_survived = acc.executed_survived;
     let total_killed: usize = acc.forms.iter().map(|f| f.killed).sum();
     let total_survived: usize = acc.forms.iter().map(|f| f.survived).sum();
+    let total_timeout: usize = acc.forms.iter().map(|f| f.timeout).sum();
     let total_uncovered: usize = acc.forms.iter().map(|f| f.uncovered).sum();
-    let carried_killed = total_killed.saturating_sub(run_killed);
 
     if acc.baseline_failed {
         eprintln!("[mutator] FAIL (exit 2): baseline tests failed before mutation. Fix failing tests first.");
-    } else if acc.survived {
-        log_survived_summary(run_killed, run_survived, total_killed, total_survived, total_uncovered);
-    } else if total_killed == 0 && total_uncovered > 0 {
-        eprintln!("[mutator] WARN (exit 0): 0 mutants executed ({total_uncovered} uncovered). Generate coverage or pass --no-coverage before treating as PASS.");
-    } else if run_killed > 0 && carried_killed > 0 {
-        eprintln!("[mutator] PASS (exit 0): all {total_killed} tested mutants killed (this run: killed={run_killed}; carried-forward: killed={carried_killed}; uncovered={total_uncovered}).");
-    } else if total_killed > 0 {
-        let word = mutant_word(total_killed);
-        eprintln!("[mutator] PASS (exit 0): all {total_killed} tested {word} killed (uncovered={total_uncovered}).");
-    } else {
-        eprintln!("[mutator] INFO (exit 0): 0 mutation sites executed.");
+        return;
     }
+    if acc.survived {
+        log_survived_summary(acc.executed_killed, acc.executed_survived, total_killed, total_survived, total_uncovered);
+    }
+    if acc.timed_out {
+        eprintln!(
+            "{}",
+            format_timeout_summary(acc.executed_timeout, total_killed, total_survived, total_timeout, total_uncovered)
+        );
+    }
+    if !acc.survived && !acc.timed_out {
+        eprintln!("{}", format_pass_summary(acc.executed_killed, total_killed, total_uncovered));
+    }
+}
+
+struct BatchScanCtx<'a, P> {
+    options: &'a Options,
+    root: &'a Path,
+    changed_lines: Option<&'a HashMap<String, ChangedLines>>,
+    session: &'a CacheSession,
+    history_index: &'a HistoryIndex,
+    empty_history: &'a History,
+    provider: &'a P,
+}
+
+fn build_single_batch_target<P: CliProvider + Sync>(
+    ctx: &BatchScanCtx<'_, P>,
+    manifests: &mut ManifestStampCache,
+    path: &Path,
+) -> Option<BatchProbeTarget> {
+    let language = ctx.provider.language_of(path)?;
+    if !matches!(language, "typescript" | "vue") {
+        return None;
+    }
+    let original = std::fs::read(path).ok()?;
+    let source = String::from_utf8(original.clone()).ok()?;
+    let cov = coverage_for(ctx.options, ctx.root, path, ctx.provider);
+    let lookup = lookup_file_cache_resolved(ctx.session, manifests, path, ctx.root, ctx.provider);
+    let file_key = lookup.file_key.as_deref()?;
+    let found = match lookup.cached_sites {
+        Some(cached) => cached.to_vec(),
+        None => ctx.provider.sites_in_file(&source, path, ctx.root, file_key),
+    };
+    let covered = coverage_map(&found, cov.as_ref(), ctx.options.no_coverage);
+    let history = ctx.history_index.get(file_key).unwrap_or(ctx.empty_history);
+    let digests = ctx.provider.form_digests(&source, path, ctx.root);
+    let eff_lines = effective_lines(ctx.options.lines.as_ref(), Some(file_key), ctx.changed_lines);
+    let selected = select_sites(&found, &covered, history, &digests, ctx.options.mutate_all, eff_lines.as_deref());
+    (!selected.is_empty()).then(|| BatchProbeTarget {
+        rel: file_key.to_string(),
+        original,
+        language,
+        selected,
+    })
+}
+
+fn collect_batch_probe_targets<P: CliProvider + Sync>(
+    ctx: &BatchScanCtx<'_, P>,
+    manifests: &mut ManifestStampCache,
+    files: &[PathBuf],
+) -> Vec<BatchProbeTarget> {
+    if files.len() <= 1 || ctx.options.no_persistent_runner || ctx.options.test_command.is_none() {
+        return Vec::new();
+    }
+    files
+        .iter()
+        .filter_map(|path| build_single_batch_target(ctx, manifests, path))
+        .collect()
 }
 
 fn mutate_files<P: CliProvider + Sync>(
@@ -1512,6 +1624,22 @@ fn mutate_files<P: CliProvider + Sync>(
     let history_index = HistoryIndex::load(root);
     let empty_history = History::default();
     let mut worker_ctx = WorkerContext::with_cache(!options.no_cache);
+    if files.len() > 1 {
+        worker_ctx.set_batch_files(root, files);
+        let scan_ctx = BatchScanCtx {
+            options,
+            root,
+            changed_lines,
+            session: &session,
+            history_index: &history_index,
+            empty_history: &empty_history,
+            provider,
+        };
+        let targets = collect_batch_probe_targets(&scan_ctx, &mut manifests, files);
+        if targets.len() > 1 {
+            worker_ctx.set_batch_probe_targets(targets);
+        }
+    }
     let mut acc = MutateAccumulator::default();
     let mut misses = Vec::new();
     let mut active_keys = HashSet::with_capacity(files.len());
@@ -1541,7 +1669,7 @@ fn mutate_files<P: CliProvider + Sync>(
     acc.written.retain(|path| seen_written.insert(path.clone()));
     emit_mutate_output(options, &acc);
     log_mutate_summary(&acc);
-    finish(acc.baseline_failed, acc.survived)
+    finish(acc.baseline_failed, acc.survived, acc.timed_out)
 }
 
 /// Execute the full CLI pipeline with the supplied provider.
@@ -2284,6 +2412,15 @@ mod tests {
 
         let s_zero = format_survived_summary(1, 0, 1, 0, 0);
         assert!(s_zero.contains("0 mutants survived"));
+
+        let s_to = format_timeout_summary(2, 3, 0, 2, 0);
+        assert!(s_to.contains("FAIL (exit 3): 2 mutants timed out"));
+        assert_eq!(finish(false, false, false), 0);
+        assert_eq!(finish(true, false, false), 2);
+        assert_eq!(finish(false, true, false), 3);
+        assert_eq!(finish(false, false, true), 3);
+        assert!(parse_args_with_help(&["--full-graph".into()], "").full_graph);
+        assert!(!parse_args_with_help(&[], "").full_graph);
 
         let changed_opts = Options {
             changed: true,

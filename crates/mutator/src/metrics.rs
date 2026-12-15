@@ -107,7 +107,7 @@ fn outcomes_of(data: &EdnValue) -> HashMap<String, String> {
             continue;
         };
         let status = val.strip_prefix(':').unwrap_or(val);
-        if matches!(status, "killed" | "survived") {
+        if matches!(status, "killed" | "survived" | "timeout") {
             found.insert(key.to_string(), status.to_string());
         }
     }
@@ -226,7 +226,7 @@ impl HistoryIndex {
 
 fn render_form(form: &FormResult) -> EdnValue {
     let kind = if form.private { "defn-" } else { "defn" };
-    EdnValue::Map(vec![
+    let mut fields = vec![
         (EdnValue::Str("id".into()), EdnValue::Str(form.id.clone())),
         (EdnValue::Str("kind".into()), EdnValue::Str(kind.into())),
         (
@@ -253,15 +253,22 @@ fn render_form(form: &FormResult) -> EdnValue {
             EdnValue::Str("survived".into()),
             EdnValue::Int(form.survived as i64),
         ),
-        (
-            EdnValue::Str("uncovered".into()),
-            EdnValue::Int(form.uncovered as i64),
-        ),
-        (
-            EdnValue::Str("sites".into()),
-            EdnValue::Int(form.sites as i64),
-        ),
-    ])
+    ];
+    if form.timeout > 0 {
+        fields.push((
+            EdnValue::Str("timeout".into()),
+            EdnValue::Int(form.timeout as i64),
+        ));
+    }
+    fields.push((
+        EdnValue::Str("uncovered".into()),
+        EdnValue::Int(form.uncovered as i64),
+    ));
+    fields.push((
+        EdnValue::Str("sites".into()),
+        EdnValue::Int(form.sites as i64),
+    ));
+    EdnValue::Map(fields)
 }
 
 fn render_snapshot(
@@ -312,7 +319,7 @@ fn file_outcomes(outcomes: &HashMap<String, String>, file_key: &str) -> HashMap<
         .iter()
         .filter(|(mutation, status)| {
             mutation_file(mutation).as_deref() == Some(file_key)
-                && matches!(status.as_str(), "killed" | "survived")
+                && matches!(status.as_str(), "killed" | "survived" | "timeout")
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
@@ -599,6 +606,7 @@ mod tests {
             digest: digest.into(),
             killed,
             survived: 0,
+            timeout: 0,
             uncovered: 1,
             sites: 2,
         }

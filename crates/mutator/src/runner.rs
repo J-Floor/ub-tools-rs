@@ -10,6 +10,13 @@ use std::time::{Duration, Instant};
 
 use crate::path_util::{relative_posix, resolve_path};
 
+/// Cached baseline key `(command_identity, working_directory_string)`.
+pub type BaselineKey = (Vec<String>, String);
+/// Cached baseline outcome `(passed, duration_seconds, failure_tail)`.
+pub type BaselineEntry = (bool, f64, String);
+/// Cache of baselines across files in a run.
+pub type BaselineCache = HashMap<BaselineKey, BaselineEntry>;
+
 /// Per-mutant timeout policy combining baseline-relative scaling and optional hard cap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimeoutPolicy {
@@ -30,6 +37,7 @@ impl Default for TimeoutPolicy {
 
 impl TimeoutPolicy {
     pub const FLOOR_SECONDS: f64 = 2.0;
+    pub const MIN_SAFE_BASELINE_RATIO: f64 = 1.5;
     const PERSISTENT_BOOT_FLOOR_SECONDS: f64 = 30.0;
     const PERSISTENT_BOOT_DEFAULT_SECONDS: f64 = 60.0;
 
@@ -40,6 +48,24 @@ impl TimeoutPolicy {
             Some(cap) => scaled.min(cap),
             None => scaled,
         }
+    }
+
+    /// Guard against mutant timeouts `<= baseline * 1.5`, which would otherwise cause guaranteed
+    /// timeouts to silently pass as `KILLED` (`exit 0`).
+    pub fn validate_against_baseline(&self, baseline_seconds: f64) -> Result<f64, String> {
+        let mutant_timeout = self.compute_mutant(baseline_seconds);
+        let min_safe = baseline_seconds * Self::MIN_SAFE_BASELINE_RATIO;
+        if baseline_seconds > 0.0 && mutant_timeout <= min_safe {
+            let cap_desc = self
+                .max_seconds
+                .map(|c| format!("--timeout {c:.1}s"))
+                .unwrap_or_else(|| format!("--timeout-factor {:.2}", self.factor));
+            return Err(format!(
+                "Unsafe mutant timeout ({mutant_timeout:.1}s via {cap_desc}) is <= {:.1}x measured baseline ({baseline_seconds:.1}s; requires > {min_safe:.1}s). Refusing to run mutants because guaranteed timeouts would silently pass as KILLED (false PASS). Raise --timeout or narrow test scope.",
+                Self::MIN_SAFE_BASELINE_RATIO
+            ));
+        }
+        Ok(mutant_timeout)
     }
 
     /// Generous cold-boot timeout for persistent Vitest startup so a tight `--timeout`
@@ -94,19 +120,6 @@ pub(crate) enum TestPlan {
 impl TestPlan {
     pub(crate) fn subprocess(command: Command, cwd: PathBuf) -> Self {
         Self::Subprocess { command, cwd }
-    }
-
-    pub(crate) fn baseline_key(&self) -> (Vec<String>, String) {
-        match self {
-            Self::Subprocess { command, cwd } => (
-                command_key(command),
-                cwd.to_string_lossy().into_owned(),
-            ),
-            Self::VitestPersistent { config, cwd, .. } => (
-                config.baseline_identity(),
-                cwd.to_string_lossy().into_owned(),
-            ),
-        }
     }
 }
 
@@ -1312,5 +1325,27 @@ mod tests {
             finish_pipe_capture(spawn_pipe_capture_with_limit(rx_capped, 10), &mut quick_child2, true),
             ("xxxxxxxxxx".to_string(), true)
         );
+    }
+
+    #[test]
+    fn timeout_policy_guard_refuses_cap_at_or_below_1_5x_baseline() {
+        let slow_cap = TimeoutPolicy {
+            factor: 10.0,
+            max_seconds: Some(30.0),
+        };
+        // 30s cap vs 231.6s baseline (ai-reply-blacklist-status scenario) MUST refuse!
+        let err = slow_cap
+            .validate_against_baseline(231.6)
+            .expect_err("30s timeout <= 1.5 * 231.6s must fail");
+        assert!(err.contains("false PASS"), "unexpected message: {err}");
+        // Exact boundary 30.0 <= 20.0 * 1.5 (= 30.0) MUST refuse!
+        assert!(slow_cap.validate_against_baseline(20.0).is_err());
+        // Safe cap: 30.0 > 19.0 * 1.5 (= 28.5) MUST succeed!
+        let ok = slow_cap
+            .validate_against_baseline(19.0)
+            .expect("30s > 28.5s should pass");
+        assert!((ok - 30.0).abs() < f64::EPSILON);
+        // Zero baseline (sub-ms stub) never falsely rejects.
+        assert!(slow_cap.validate_against_baseline(0.0).is_ok());
     }
 }

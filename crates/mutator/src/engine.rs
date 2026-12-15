@@ -14,13 +14,7 @@ use crate::workers::{
     CheckpointSink, FileExecutionRequest, PlanExecutionOutcome, WorkerContext, execute_file_plan,
 };
 
-/// Cached baseline key `(command_identity, working_directory_string)`.
-pub type BaselineKey = (Vec<String>, String);
-/// Cached baseline outcome `(passed, duration_seconds, failure_tail)`.
-pub type BaselineEntry = (bool, f64, String);
-/// Cache of baselines across files in a run.
-pub type BaselineCache = HashMap<BaselineKey, BaselineEntry>;
-
+pub use crate::runner::{BaselineCache, BaselineEntry, BaselineKey};
 use crate::sources::DiscoverProvider;
 
 /// `(start_line, end_line, name, private)` span tuple for a form.
@@ -249,6 +243,29 @@ struct FormParts<'a> {
     policy: UnrecordedPolicy,
 }
 
+fn tally_form_sites(owned: &[&Site], parts: &FormParts<'_>) -> (usize, usize, usize, usize) {
+    let (mut killed, mut survived, mut timeout, mut uncovered) = (0, 0, 0, 0);
+    for site in owned {
+        if !parts
+            .covered
+            .get(&site.mutation_id)
+            .copied()
+            .unwrap_or(false)
+        {
+            uncovered += 1;
+            continue;
+        }
+        match parts.outcomes.get(&site.mutation_id).map(String::as_str) {
+            Some("killed") => killed += 1,
+            Some("survived") => survived += 1,
+            Some("timeout") => timeout += 1,
+            _ if parts.policy == UnrecordedPolicy::CountAsSurvived => survived += 1,
+            _ => {}
+        }
+    }
+    (killed, survived, timeout, uncovered)
+}
+
 fn build_forms_from_parts(parts: &FormParts<'_>) -> Vec<FormResult> {
     let mut grouped: HashMap<(String, String), Vec<&Site>> = HashMap::new();
     for site in parts.sites {
@@ -265,26 +282,7 @@ fn build_forms_from_parts(parts: &FormParts<'_>) -> Vec<FormResult> {
     for (key, (start, end, name, private)) in ordered {
         let (namespace, form) = key;
         let owned = grouped.get(key).map(Vec::as_slice).unwrap_or(&[]);
-        let mut killed = 0usize;
-        let mut survived = 0usize;
-        let mut uncovered = 0usize;
-        for site in owned {
-            if !parts
-                .covered
-                .get(&site.mutation_id)
-                .copied()
-                .unwrap_or(false)
-            {
-                uncovered += 1;
-                continue;
-            }
-            match parts.outcomes.get(&site.mutation_id).map(String::as_str) {
-                Some("killed") => killed += 1,
-                Some("survived") => survived += 1,
-                _ if parts.policy == UnrecordedPolicy::CountAsSurvived => survived += 1,
-                _ => {}
-            }
-        }
+        let (killed, survived, timeout, uncovered) = tally_form_sites(owned, parts);
         forms.push(FormResult {
             id: form.clone(),
             namespace: namespace.clone(),
@@ -296,6 +294,7 @@ fn build_forms_from_parts(parts: &FormParts<'_>) -> Vec<FormResult> {
             digest: parts.digests.get(key).cloned().unwrap_or_default(),
             killed,
             survived,
+            timeout,
             uncovered,
             sites: owned.len(),
         });
@@ -402,6 +401,7 @@ pub struct MutateOptions<'a> {
     pub timeout_factor: f64,
     pub timeout_cap: Option<f64>,
     pub persistent_mode: PersistentRunnerMode,
+    pub full_graph: bool,
     pub mutation_warning: i64,
     pub max_workers: Option<usize>,
     pub xcode_scheme: Option<&'a str>,
@@ -705,7 +705,8 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
             &mut owned_ctx
         }
     };
-    let importers = ctx_ref.importers_of(&exec.loaded.root, &exec.loaded.file_key);
+    let importers_depth = ctx_ref.importers_with_depth(&exec.loaded.root, &exec.loaded.file_key);
+    let importers: HashSet<String> = importers_depth.keys().cloned().collect();
     let plan = resolve_test_plan(
         provider,
         &exec.loaded.root,
@@ -715,6 +716,19 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
         &importers,
         runner.allows_persistent_sessions(),
     );
+    let pkg_dir = crate::runner::nearest(&exec.loaded.path, "package.json", &exec.loaded.root)
+        .unwrap_or_else(|| exec.loaded.root.clone());
+    let tiered_specs = if importers_depth.is_empty() {
+        None
+    } else {
+        Some(crate::routing::partition_tiered_specs(
+            &exec.loaded.file_key,
+            &importers_depth,
+            &exec.loaded.root,
+            &pkg_dir,
+            provider,
+        ))
+    };
     let checkpointer = (!opts.no_metrics).then(|| {
         EdnCheckpointer::new(
             &exec.loaded.root,
@@ -730,10 +744,13 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
         root: &exec.loaded.root,
         source: &exec.loaded.path,
         file_key: &exec.loaded.file_key,
+        language: exec.loaded.language,
         original: &exec.loaded.original,
         selected: exec.selected,
         plan: &plan,
         importers: &importers,
+        tiered_specs,
+        full_graph: opts.full_graph,
         timeout_policy: TimeoutPolicy {
             factor: opts.timeout_factor,
             max_seconds: opts.timeout_cap,
@@ -756,6 +773,15 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
             &command_display,
             &output_tail,
         ))),
+        PlanExecutionOutcome::TimeoutCapTooLow { message } => {
+            eprintln!("[mutator] FAIL: {message}");
+            Err(Box::new(RunResult {
+                path: exec.loaded.file_key.clone(),
+                baseline_failed: true,
+                baseline_message: message,
+                ..Default::default()
+            }))
+        }
         PlanExecutionOutcome::OverlayError(err) => Err(Box::new(RunResult {
             path: exec.loaded.file_key.clone(),
             baseline_failed: true,
@@ -765,17 +791,22 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
     }
 }
 
-fn count_executed_outcomes(selected: &[Site], outcomes: &HashMap<String, String>) -> (usize, usize) {
+fn count_executed_outcomes(
+    selected: &[Site],
+    outcomes: &HashMap<String, String>,
+) -> (usize, usize, usize) {
     let mut killed = 0usize;
     let mut survived = 0usize;
+    let mut timeout = 0usize;
     for site in selected {
         match outcomes.get(&site.mutation_id).map(String::as_str) {
             Some("killed") => killed += 1,
             Some("survived") => survived += 1,
+            Some("timeout") => timeout += 1,
             _ => {}
         }
     }
-    (killed, survived)
+    (killed, survived, timeout)
 }
 
 fn persist_file_metrics(
@@ -870,7 +901,8 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
         return *early;
     }
 
-    let (executed_killed, executed_survived) = count_executed_outcomes(&selected, &outcomes);
+    let (executed_killed, executed_survived, executed_timeout) =
+        count_executed_outcomes(&selected, &outcomes);
     let policy = if opts.lines.is_none() {
         UnrecordedPolicy::CountAsSurvived
     } else {
@@ -898,6 +930,7 @@ fn mutate_file_impl<R: Runner + Sync, E: EngineProvider>(
         statuses: statuses(&found, &covered, &outcomes),
         executed_killed,
         executed_survived,
+        executed_timeout,
         sites: found,
         ..Default::default()
     }
@@ -1464,6 +1497,7 @@ mod tests {
             timeout_factor: 10.0,
             timeout_cap: None,
             persistent_mode: PersistentRunnerMode::Auto,
+            full_graph: false,
             mutation_warning: 50,
             max_workers: Some(1),
             xcode_scheme: None,
@@ -1914,6 +1948,7 @@ mod tests {
                 timeout_factor: 10.0,
                 timeout_cap: None,
                 persistent_mode: PersistentRunnerMode::Disabled,
+                full_graph: false,
                 mutation_warning: 50,
                 max_workers: Some(1),
                 xcode_scheme: None,

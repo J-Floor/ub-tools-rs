@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aliases;
 pub mod cache;
 pub mod cli;
 pub mod coverage;
@@ -9,12 +10,17 @@ pub mod crapper_bridge;
 pub mod edn;
 pub mod engine;
 pub mod functions;
+pub mod import_graph;
 pub mod metrics;
 pub mod model;
+pub(crate) mod overlay;
 pub mod path_util;
+pub mod probe;
 pub mod report;
+pub mod routing;
 pub mod runner;
 pub mod sites;
 pub mod sources;
 pub(crate) mod vitest;
+pub(crate) mod vitest_session;
 pub mod workers;

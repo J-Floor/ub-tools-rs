@@ -23,34 +23,78 @@ fn pad_left(text: &str, width: usize) -> String {
     }
 }
 
-/// Format per-function killed/survived/uncovered/score table.
+fn format_table_header(name_width: usize, namespace_width: usize, show_timeout: bool) -> String {
+    if show_timeout {
+        format!(
+            "{} {} {:>7} {:>9} {:>8} {:>10} {:>6} {:>7}",
+            pad_left("Function", name_width),
+            pad_left("Namespace", namespace_width),
+            "Killed",
+            "Survived",
+            "Timeout",
+            "Uncovered",
+            "Sites",
+            "Score"
+        )
+    } else {
+        format!(
+            "{} {} {:>7} {:>9} {:>10} {:>6} {:>7}",
+            pad_left("Function", name_width),
+            pad_left("Namespace", namespace_width),
+            "Killed",
+            "Survived",
+            "Uncovered",
+            "Sites",
+            "Score"
+        )
+    }
+}
+
+fn format_table_row(
+    name: &str,
+    namespace: &str,
+    name_width: usize,
+    namespace_width: usize,
+    counts: (usize, usize, usize, usize, usize),
+    score: &str,
+    show_timeout: bool,
+) -> String {
+    let (killed, survived, timeout, uncovered, sites) = counts;
+    if show_timeout {
+        format!(
+            "{} {} {:7} {:9} {:8} {:10} {:6} {:>7}",
+            pad_left(name, name_width),
+            pad_left(namespace, namespace_width),
+            killed,
+            survived,
+            timeout,
+            uncovered,
+            sites,
+            score
+        )
+    } else {
+        format!(
+            "{} {} {:7} {:9} {:10} {:6} {:>7}",
+            pad_left(name, name_width),
+            pad_left(namespace, namespace_width),
+            killed,
+            survived,
+            uncovered,
+            sites,
+            score
+        )
+    }
+}
+
+/// Format per-function killed/survived/(timeout)/uncovered/score table.
 pub fn format_results(forms: &[FormResult]) -> String {
     if forms.is_empty() {
         return "No functions to mutate.\n".to_string();
     }
-    let max_name = forms
-        .iter()
-        .map(|f| f.name.chars().count())
-        .max()
-        .unwrap_or(0);
-    let max_ns = forms
-        .iter()
-        .map(|f| f.namespace.chars().count())
-        .max()
-        .unwrap_or(0);
-    let name_width = max_name.clamp(8, 48);
-    let namespace_width = max_ns.clamp(9, 72);
-
-    let header = format!(
-        "{} {} {:>7} {:>9} {:>10} {:>6} {:>7}",
-        pad_left("Function", name_width),
-        pad_left("Namespace", namespace_width),
-        "Killed",
-        "Survived",
-        "Uncovered",
-        "Sites",
-        "Score"
-    );
+    let name_width = forms.iter().map(|f| f.name.chars().count()).max().unwrap_or(0).clamp(8, 48);
+    let namespace_width = forms.iter().map(|f| f.namespace.chars().count()).max().unwrap_or(0).clamp(9, 72);
+    let show_timeout = forms.iter().any(|f| f.timeout > 0);
+    let header = format_table_header(name_width, namespace_width, show_timeout);
 
     let mut ordered: Vec<&FormResult> = forms.iter().collect();
     ordered.sort_by(|a, b| {
@@ -58,12 +102,8 @@ pub fn format_results(forms: &[FormResult]) -> String {
         let sb = b.score();
         sa.is_some()
             .cmp(&sb.is_some())
-            .then_with(|| {
-                sa.unwrap_or(0.0)
-                    .partial_cmp(&sb.unwrap_or(0.0))
-                    .unwrap_or(Ordering::Equal)
-            })
-            .then_with(|| b.survived.cmp(&a.survived))
+            .then_with(|| sa.unwrap_or(0.0).partial_cmp(&sb.unwrap_or(0.0)).unwrap_or(Ordering::Equal))
+            .then_with(|| (b.survived + b.timeout).cmp(&(a.survived + a.timeout)))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -72,45 +112,40 @@ pub fn format_results(forms: &[FormResult]) -> String {
     lines.push(header);
     lines.push(divider.clone());
 
-    let mut killed = 0usize;
-    let mut survived = 0usize;
-    let mut uncovered = 0usize;
-    let mut total_sites = 0usize;
-
+    let (mut killed, mut survived, mut timeout, mut uncovered, mut total_sites) = (0, 0, 0, 0, 0);
     for form in ordered {
-        lines.push(format!(
-            "{} {} {:7} {:9} {:10} {:6} {}",
-            pad_left(&form.name, name_width),
-            pad_left(&form.namespace, namespace_width),
-            form.killed,
-            form.survived,
-            form.uncovered,
-            form.sites,
-            format_score(form),
+        let score_str = format_score(form);
+        lines.push(format_table_row(
+            &form.name,
+            &form.namespace,
+            name_width,
+            namespace_width,
+            (form.killed, form.survived, form.timeout, form.uncovered, form.sites),
+            &score_str,
+            show_timeout,
         ));
         killed += form.killed;
         survived += form.survived;
+        timeout += form.timeout;
         uncovered += form.uncovered;
         total_sites += form.sites;
     }
 
-    let executed = killed + survived;
+    let executed = killed + survived + timeout;
     let total_score = if executed == 0 {
         "n/a".to_string()
     } else {
         format!("{:.1}%", (killed as f64 / executed as f64) * 100.0)
     };
-
     lines.push(divider);
-    lines.push(format!(
-        "{} {} {:7} {:9} {:10} {:6} {:>7}",
-        pad_left("Total", name_width),
-        " ".repeat(namespace_width),
-        killed,
-        survived,
-        uncovered,
-        total_sites,
-        total_score,
+    lines.push(format_table_row(
+        "Total",
+        "",
+        name_width,
+        namespace_width,
+        (killed, survived, timeout, uncovered, total_sites),
+        &total_score,
+        show_timeout,
     ));
     lines.push(String::new());
     lines.join("\n")
@@ -180,6 +215,7 @@ pub struct MutateReport<'a> {
     pub skipped: &'a [SkippedFile],
     pub executed_killed: usize,
     pub executed_survived: usize,
+    pub executed_timeout: usize,
     pub baseline_failed: bool,
     pub scoped: bool,
 }
@@ -281,8 +317,10 @@ pub fn format_scan_json(files: &[ScanFileData]) -> String {
 struct MutateSummaryJson {
     killed: usize,
     survived: usize,
+    timeout: usize,
     executed_killed: usize,
     executed_survived: usize,
+    executed_timeout: usize,
     uncovered: usize,
     sites: usize,
     score: Option<f64>,
@@ -312,13 +350,14 @@ struct MutateJson<'a> {
 pub fn format_mutate_json(report: &MutateReport<'_>) -> String {
     let killed: usize = report.forms.iter().map(|f| f.killed).sum();
     let survived: usize = report.forms.iter().map(|f| f.survived).sum();
+    let timeout: usize = report.forms.iter().map(|f| f.timeout).sum();
     let uncovered: usize = report.forms.iter().map(|f| f.uncovered).sum();
     let total_sites: usize = if report.scoped || report.forms.is_empty() {
         report.sites.len()
     } else {
         report.forms.iter().map(|f| f.sites).sum()
     };
-    let executed = killed + survived;
+    let executed = killed + survived + timeout;
     let score = if executed == 0 {
         None
     } else {
@@ -341,8 +380,10 @@ pub fn format_mutate_json(report: &MutateReport<'_>) -> String {
         summary: MutateSummaryJson {
             killed,
             survived,
+            timeout,
             executed_killed: report.executed_killed,
             executed_survived: report.executed_survived,
+            executed_timeout: report.executed_timeout,
             uncovered,
             sites: total_sites,
             score,
@@ -374,6 +415,7 @@ mod tests {
             digest: "d".to_string(),
             killed,
             survived,
+            timeout: 0,
             uncovered,
             sites,
         }
@@ -534,8 +576,10 @@ mod tests {
             serde_json::json!({
                 "killed": 0,
                 "survived": 0,
+                "timeout": 0,
                 "executed_killed": 0,
                 "executed_survived": 0,
+                "executed_timeout": 0,
                 "uncovered": 0,
                 "sites": 0,
                 "score": null,
@@ -574,6 +618,7 @@ mod tests {
             skipped: &skipped,
             executed_killed: 1,
             executed_survived: 0,
+            executed_timeout: 0,
             baseline_failed: true,
             scoped: false,
         });

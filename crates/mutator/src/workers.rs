@@ -1,750 +1,40 @@
-//! Run mutants in symlink overlays, preserving binary bytes and cleaning up reliably.
+//! Per-run worker context, tiered overlay computation, and unified file-plan dispatch.
+//!
+//! Low-level symlink overlay and subprocess helpers live in [`crate::overlay`];
+//! persistent Vitest session orchestration lives in [`crate::vitest_session`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::ErrorKind;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
-use rayon::prelude::*;
-use regex::Regex;
-use ub_runtime::FileStamp;
-
-use crate::cache::{CachedImports, ImportGraphCache};
-use crate::engine::{BaselineCache, BaselineKey};
+use crate::import_graph::has_js_extension;
+pub use crate::import_graph::{ImportGraph, importers_of};
 use crate::model::Site;
-use crate::path_util::{relative_posix, resolve_path, to_posix};
-use crate::runner::{Command, Runner, TestPlan, TimeoutPolicy, display_command};
-use crate::vitest::{FilterSource, SpawnOutcome, VitestConfig, VitestRunOutcome, VitestWorker};
+use crate::overlay::{SubprocessPoolArgs, execute_subprocess_plan, run_subprocess_pool};
+pub use crate::overlay::{
+    CONFIGS, CheckpointSink, MutantRunConfig, SKIP_LINK, apply_site, apply_site_bytes,
+    create_workers, delete_tree, delete_tree_with, execute_site, mapped_cwd, new_run_dir, symlink,
+    worker_count,
+};
+pub(crate) use crate::overlay::{FileExecutionRequest, PlanExecutionOutcome};
+use crate::path_util::{relative_posix, resolve_path};
+use crate::probe::BatchProbeTarget;
+use crate::runner::{BaselineCache, Runner, TestPlan};
+use crate::vitest::VitestConfig;
+use crate::vitest_session::{
+    ReusableVitestPool, SessionResources, VitestPlanInput, build_execution_tiers,
+    execute_vitest_persistent_plan,
+};
 
-/// Directories excluded from worker symlink overlays.
-pub const SKIP_LINK: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    ".idea",
-    ".venv",
-    "venv",
-    "target",
-    "dist",
-    "build",
-    "out",
-    "coverage",
-    ".metrics",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".clj-kondo",
-    ".gradle",
-    ".build",
-    ".swiftpm",
-    "DerivedData",
-];
-
-/// Top-level manifest/config files copied privately into each worker.
-pub const CONFIGS: &[&str] = &[
-    "deps.edn",
-    "bb.edn",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "settings.gradle",
-    "go.mod",
-    "go.sum",
-    "package.json",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "tsconfig.json",
-    "Cargo.toml",
-    "Cargo.lock",
-    "pyproject.toml",
-    "pytest.ini",
-    "setup.cfg",
-    "setup.py",
-    "conftest.py",
-    "requirements.txt",
-    "Pipfile",
-    "poetry.lock",
-];
-
-const LOCKFILES: &[&str] = &[
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "Cargo.lock",
-    "go.sum",
-    "poetry.lock",
-];
-
-const JS_EXTENSIONS: &[&str] = &[
-    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue",
-];
-
-static SPECIFIER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:from|import|require)\s*\(?\s*['"](\.[^'"]*)['"]"#).expect("valid regex")
-});
-
-/// Replace UTF-8 byte slice `start..end` in `source` with `mutant`.
-pub fn apply_site(source: &str, start: usize, end: usize, mutant: &str) -> Result<String, String> {
-    let data = source.as_bytes();
-    if start > end || end > data.len() {
-        return Err(format!(
-            "byte span {start}..{end} out of range {}",
-            data.len()
-        ));
-    }
-    let mut updated = Vec::with_capacity(data.len() - (end - start) + mutant.len());
-    updated.extend_from_slice(&data[..start]);
-    updated.extend_from_slice(mutant.as_bytes());
-    updated.extend_from_slice(&data[end..]);
-    String::from_utf8(updated).map_err(|e| e.to_string())
-}
-
-/// Apply a byte mutation directly on raw file bytes so non-mutated lines (including CRLF) are preserved verbatim.
-pub fn apply_site_bytes(
-    original: &[u8],
-    start: usize,
-    end: usize,
-    mutant: &str,
-) -> Result<Vec<u8>, String> {
-    if start > end || end > original.len() {
-        return Err(format!(
-            "byte span {start}..{end} out of range {}",
-            original.len()
-        ));
-    }
-    let mut updated = Vec::with_capacity(original.len() - (end - start) + mutant.len());
-    updated.extend_from_slice(&original[..start]);
-    updated.extend_from_slice(mutant.as_bytes());
-    updated.extend_from_slice(&original[end..]);
-    Ok(updated)
-}
-
-/// Smaller of site count, available cores, and optional `--max-workers` (or default worker cap), clamped to at least 1.
-pub fn worker_count(site_count: usize, requested: Option<usize>) -> usize {
-    let processors = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    worker_count_for(site_count, processors, requested)
-}
-
-fn worker_count_for(site_count: usize, processors: usize, requested: Option<usize>) -> usize {
-    let limit = match requested {
-        Some(n) => n,
-        None => ub_runtime::default_mutator_workers(processors),
-    };
-    1.max(site_count.min(processors).min(limit))
-}
-
-/// Create a fresh run directory under `root/target/mutation-workers`.
-pub fn new_run_dir(root: &Path) -> std::io::Result<PathBuf> {
-    let directory = root
-        .join("target")
-        .join("mutation-workers")
-        .join(format!("run-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&directory)?;
-    Ok(directory)
-}
-
-fn acquire_run_dir(root: &Path) -> std::io::Result<PathBuf> {
-    let workers_dir = root.join("target").join("mutation-workers");
-    std::fs::create_dir_all(&workers_dir)?;
-    let stable = workers_dir.join("run-active");
-    if std::fs::symlink_metadata(&stable).is_ok() {
-        let _ = delete_tree_with(&stable, 2, std::thread::sleep);
-    }
-    match std::fs::create_dir(&stable) {
-        Ok(()) => Ok(stable),
-        Err(_) => new_run_dir(root),
-    }
-}
-
-fn remove_link_entry(path: &Path) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if meta.file_type().is_symlink() {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-            let res = if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                std::fs::remove_dir(path)
-            } else {
-                std::fs::remove_file(path)
-            };
-            return match res {
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-                other => other,
-            };
-        }
-        #[cfg(not(windows))]
-        {
-            return match std::fs::remove_file(path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-                other => other,
-            };
-        }
-    }
-    if meta.is_dir() {
-        std::fs::remove_dir(path)
-    } else {
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            other => other,
-        }
-    }
-}
-
-fn create_os_symlink(link: &Path, resolved_target: &Path, is_dir: bool) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let _ = is_dir;
-        std::os::unix::fs::symlink(resolved_target, link)
-    }
-    #[cfg(windows)]
-    {
-        if is_dir {
-            std::os::windows::fs::symlink_dir(resolved_target, link)
-        } else {
-            std::os::windows::fs::symlink_file(resolved_target, link)
-        }
-    }
-}
-
-fn symlink_known(
-    link: &Path,
-    resolved_target: &Path,
-    is_dir: bool,
-    check_existing: bool,
-) -> std::io::Result<()> {
-    if let Some(parent) = link.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if check_existing && std::fs::symlink_metadata(link).is_ok() {
-        remove_link_entry(link)?;
-    }
-    create_os_symlink(link, resolved_target, is_dir)
-}
-
-/// Create a symlink from `link` to resolved `target`, replacing any existing link/file at `link`.
-pub fn symlink(link: &Path, target: &Path) -> std::io::Result<()> {
-    let resolved = resolve_path(target);
-    symlink_known(link, &resolved, resolved.is_dir(), true)
-}
-
-/// Remove a worker tree without following symlinks into the real project.
-pub fn delete_tree(path: &Path) -> std::io::Result<()> {
-    delete_tree_with(path, 20, std::thread::sleep)
-}
-
-/// Retryable tree deletion with configurable attempt count and sleep hook for tests.
-pub fn delete_tree_with<F>(path: &Path, attempts: usize, mut sleep: F) -> std::io::Result<()>
-where
-    F: FnMut(Duration),
-{
-    let mut last_err = None;
-    for attempt in 0..attempts {
-        match delete_once(path) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt + 1 < attempts {
-                    sleep(Duration::from_secs_f64(0.25 * (attempt + 1) as f64));
-                }
-            }
-        }
-    }
-    match last_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
-}
-
-fn delete_once_seq(path: &Path) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if meta.file_type().is_symlink() {
-        return remove_link_entry(path);
-    }
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            delete_once_seq(&entry.path())?;
-        }
-        return std::fs::remove_dir(path);
-    }
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
-
-fn delete_once(path: &Path) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if meta.file_type().is_symlink() {
-        return remove_link_entry(path);
-    }
-    if meta.is_dir() {
-        let entries: Vec<PathBuf> = std::fs::read_dir(path)?
-            .map(|entry| entry.map(|item| item.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        if entries.len() > 1 {
-            entries.par_iter().try_for_each(|p| delete_once_seq(p))?;
-        } else {
-            for child in &entries {
-                delete_once_seq(child)?;
-            }
-        }
-        return std::fs::remove_dir(path);
-    }
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
-
-fn read_configs(root: &Path, relative: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
-    let mut configs = Vec::new();
-    let mut seen = HashSet::new();
-    for &name in CONFIGS.iter().chain(crate::vitest::CONFIG_FILES.iter()) {
-        if LOCKFILES.contains(&name) || name == relative || !seen.insert(name) {
-            continue;
-        }
-        let source = root.join(name);
-        if !source.is_file() {
-            continue;
-        }
-        configs.push((name.to_string(), std::fs::read(&source)?));
-    }
-    Ok(configs)
-}
-
-fn resolve_extra_config_rel(
-    root_resolved: &Path,
-    cwd: &Path,
-    relative: &str,
-    cfg_path: &str,
-) -> Option<(String, PathBuf)> {
-    let resolved_cwd = resolve_path(cwd);
-    let candidate = Path::new(cfg_path);
-    let abs = if candidate.is_absolute() {
-        resolve_path(candidate)
-    } else {
-        resolve_path(&resolved_cwd.join(candidate))
-    };
-    if !abs.is_file() {
-        return None;
-    }
-    let rel = relative_posix(&abs, root_resolved)?;
-    (rel != relative).then_some((rel, abs))
-}
-
-fn read_nested_configs(
-    root_resolved: &Path,
-    relative: &str,
-    cwd: &Path,
-    extra_config: Option<&str>,
-) -> std::io::Result<Vec<(String, Vec<u8>)>> {
-    let mut nested = Vec::new();
-    let mut seen = HashSet::new();
-    let resolved_cwd = resolve_path(cwd);
-    if resolved_cwd != *root_resolved
-        && let Some(cwd_rel) = relative_posix(&resolved_cwd, root_resolved)
-    {
-        for &name in ["package.json", "tsconfig.json"]
-            .iter()
-            .chain(crate::vitest::CONFIG_FILES.iter())
-        {
-            let rel = format!("{cwd_rel}/{name}");
-            let src = root_resolved.join(&rel);
-            if rel != relative && src.is_file() && seen.insert(rel.clone()) {
-                nested.push((rel, std::fs::read(&src)?));
-            }
-        }
-    }
-    if let Some((rel, abs)) = extra_config
-        .and_then(|p| resolve_extra_config_rel(root_resolved, cwd, relative, p))
-        && rel.contains('/')
-        && seen.insert(rel.clone())
-    {
-        nested.push((rel, std::fs::read(&abs)?));
-    }
-    Ok(nested)
-}
-
-fn write_configs(worker: &Path, configs: &[(String, Vec<u8>)]) -> std::io::Result<()> {
-    for (name, bytes) in configs {
-        std::fs::write(worker.join(name), bytes)?;
-    }
-    Ok(())
-}
-
-fn is_xcode_bundle(path: &Path) -> bool {
-    let ext = path.extension().and_then(|s| s.to_str());
-    matches!(ext, Some("xcodeproj" | "xcworkspace")) && path.is_dir()
-}
-
-fn copy_bundle(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(destination)?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let child = entry.path();
-        let target = destination.join(entry.file_name());
-        if child.is_dir() {
-            copy_bundle(&child, &target)?;
-        } else {
-            let bytes = std::fs::read(&child)?;
-            std::fs::write(target, bytes)?;
-        }
-    }
-    Ok(())
-}
-
-fn is_skip_link(name: &str) -> bool {
-    SKIP_LINK.contains(&name)
-}
-
-fn link_children(worker_dir: &Path, real_dir: &Path, skip: &HashSet<&str>) -> std::io::Result<()> {
-    if !real_dir.is_dir() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(worker_dir)?;
-    for entry in std::fs::read_dir(real_dir)? {
-        let entry = entry?;
-        let child_name = entry.file_name();
-        let name_str = child_name.to_string_lossy();
-        if skip.contains(name_str.as_ref()) || is_skip_link(name_str.as_ref()) {
-            continue;
-        }
-        let child = entry.path();
-        let destination = worker_dir.join(&child_name);
-        if destination.exists() || std::fs::symlink_metadata(&destination).is_ok() {
-            continue;
-        }
-        if is_xcode_bundle(&child) {
-            copy_bundle(&child, &destination)?;
-            continue;
-        }
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            symlink(&destination, &child)?;
-        } else {
-            create_os_symlink(&destination, &child, ft.is_dir())?;
-        }
-    }
-    Ok(())
-}
-
-fn specifiers(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for cap in SPECIFIER_RE.captures_iter(text) {
-        let raw = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let stripped = raw.split('?').next().unwrap_or(raw);
-        let stripped = stripped.split('#').next().unwrap_or(stripped);
-        if stripped.starts_with('.') {
-            found.push(stripped.to_string());
-        }
-    }
-    found
-}
-
-fn has_js_extension(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    JS_EXTENSIONS.iter().any(|ext| text.ends_with(ext))
-}
-
-fn strip_js_extension_str(path: &str) -> &str {
-    for ext in JS_EXTENSIONS {
-        if let Some(stem) = path.strip_suffix(ext) {
-            return stem;
-        }
-    }
-    path
-}
-
-fn lookup_key(rel: &str) -> String {
-    #[cfg(windows)]
-    {
-        rel.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        rel.to_string()
-    }
-}
-
-fn resolve_relative_posix(parent_rel: &str, spec: &str) -> Option<String> {
-    let mut parts: Vec<&str> = if parent_rel.is_empty() {
-        Vec::new()
-    } else {
-        parent_rel.split('/').filter(|s| !s.is_empty()).collect()
-    };
-    for seg in spec.split(['/', '\\']) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    Some(parts.join("/"))
-}
-
-fn collect_js_sources_fast(root_resolved: &Path) -> Vec<(PathBuf, String)> {
-    fn push_if_under(path: PathBuf, root_resolved: &Path, out: &mut Vec<(PathBuf, String)>) {
-        if let Some(rel) = path.strip_prefix(root_resolved).ok().map(to_posix) {
-            out.push((path, rel));
-        }
-    }
-    fn walk(dir: &Path, root_resolved: &Path, in_symlink: bool, out: &mut Vec<(PathBuf, String)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if ft.is_dir() {
-                if !is_skip_link(&name_str) && name_str != "node_modules" {
-                    walk(&path, root_resolved, in_symlink, out);
-                }
-            } else if ft.is_symlink() {
-                if path.is_dir() {
-                    if !is_skip_link(&name_str) && name_str != "node_modules" {
-                        walk(&path, root_resolved, true, out);
-                    }
-                } else if path.is_file() && has_js_extension(&path) {
-                    push_if_under(resolve_path(&path), root_resolved, out);
-                }
-            } else if ft.is_file() && has_js_extension(&path) {
-                let target = if in_symlink {
-                    resolve_path(&path)
-                } else {
-                    path
-                };
-                push_if_under(target, root_resolved, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root_resolved, root_resolved, false, &mut out);
-    out
-}
-
-fn extract_specifiers(text: &str) -> Vec<String> {
-    if !text.contains("import") && !text.contains("from") && !text.contains("require") {
-        return Vec::new();
-    }
-    specifiers(text)
-}
-
-fn resolve_specifiers(
-    source_rel: &str,
-    specs: &[String],
-    known: &HashMap<String, String>,
-) -> HashSet<String> {
-    if specs.is_empty() {
-        return HashSet::new();
-    }
-    let parent_rel = match source_rel.rsplit_once('/') {
-        Some((dir, _)) => dir,
-        None => "",
-    };
-    let mut found = HashSet::new();
-    for spec in specs {
-        let Some(norm) = resolve_relative_posix(parent_rel, spec) else {
-            continue;
-        };
-        if !norm.is_empty()
-            && let Some(canonical) = known.get(&lookup_key(&norm))
-        {
-            found.insert(canonical.clone());
-        }
-        let stem = strip_js_extension_str(&norm);
-        if !stem.is_empty() {
-            for ext in JS_EXTENSIONS {
-                let cand = format!("{stem}{ext}");
-                if let Some(canonical) = known.get(&lookup_key(&cand)) {
-                    found.insert(canonical.clone());
-                }
-            }
-        }
-        for ext in JS_EXTENSIONS {
-            let cand = if stem.is_empty() {
-                format!("index{ext}")
-            } else {
-                format!("{stem}/index{ext}")
-            };
-            if let Some(canonical) = known.get(&lookup_key(&cand)) {
-                found.insert(canonical.clone());
-            }
-        }
-    }
-    found
-}
-
-/// Reusable in-memory reverse dependency graph for JS/TS relative imports.
-#[derive(Debug, Default, Clone)]
-pub struct ImportGraph {
-    canonical: HashMap<String, String>,
-    reverse: HashMap<String, Vec<String>>,
-}
-
-struct ParsedImportSource {
-    rel: String,
-    stamp: Option<FileStamp>,
-    specifiers: Option<Vec<String>>,
-    imported: HashSet<String>,
-    was_miss: bool,
-}
-
-impl ImportGraph {
-    /// Build a reverse-import graph across all JS/TS modules under `root` in parallel.
-    pub fn build(root: &Path) -> Self {
-        Self::build_with_cache(root, false)
-    }
-
-    /// Build a reverse-import graph using the per-repository `UBC1` specifier cache when `use_cache` is true.
-    pub fn build_with_cache(root: &Path, use_cache: bool) -> Self {
-        let root_resolved = resolve_path(root);
-        let cache_path = use_cache.then(|| ImportGraphCache::repo_path(&root_resolved));
-        Self::build_with_cache_path(&root_resolved, cache_path.as_deref())
-    }
-
-    /// Build a reverse-import graph backed by an explicit optional cache path.
-    pub fn build_with_cache_path(root: &Path, cache_path: Option<&Path>) -> Self {
-        let root_resolved = resolve_path(root);
-        let sources = collect_js_sources_fast(&root_resolved);
-        let mut canonical = HashMap::with_capacity(sources.len());
-        for (_, rel) in &sources {
-            canonical.insert(lookup_key(rel), rel.clone());
-        }
-
-        let prior = cache_path.map(ImportGraphCache::load_from);
-        let parsed: Vec<ParsedImportSource> = sources
-            .par_iter()
-            .filter_map(|(path, rel)| {
-                let stamp = if prior.is_some() {
-                    FileStamp::from_paths(path, 0, 0)
-                } else {
-                    None
-                };
-                if let (Some(cache), Some(st)) = (prior.as_ref(), stamp)
-                    && let Some(cached_specs) = cache.get(rel, st)
-                {
-                    let imported = resolve_specifiers(rel, cached_specs, &canonical);
-                    return Some(ParsedImportSource {
-                        rel: rel.clone(),
-                        stamp: Some(st),
-                        specifiers: None,
-                        imported,
-                        was_miss: false,
-                    });
-                }
-                let text = std::fs::read_to_string(path).ok()?;
-                let specs = extract_specifiers(&text);
-                let imported = resolve_specifiers(rel, &specs, &canonical);
-                Some(ParsedImportSource {
-                    rel: rel.clone(),
-                    stamp,
-                    specifiers: if prior.is_some() { Some(specs) } else { None },
-                    imported,
-                    was_miss: true,
-                })
-            })
-            .collect();
-
-        let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
-        let any_miss = parsed.iter().any(|item| item.was_miss);
-        let active_cacheable = parsed.iter().filter(|item| item.stamp.is_some()).count();
-
-        if let (Some(path), Some(mut cache)) = (cache_path, prior)
-            && (any_miss || cache.len() != active_cacheable)
-        {
-            let mut next_entries = HashMap::with_capacity(active_cacheable);
-            for item in parsed {
-                for target in item.imported {
-                    reverse.entry(target).or_default().push(item.rel.clone());
-                }
-                if let Some(st) = item.stamp {
-                    if let Some(specs) = item.specifiers {
-                        next_entries.insert(
-                            item.rel,
-                            CachedImports {
-                                stamp: st,
-                                specifiers: specs,
-                            },
-                        );
-                    } else if let Some(existing) = cache.remove(&item.rel) {
-                        next_entries.insert(item.rel, existing);
-                    }
-                }
-            }
-            ImportGraphCache::from_entries(next_entries).save_to(path);
-        } else {
-            for item in parsed {
-                for target in item.imported {
-                    reverse.entry(target).or_default().push(item.rel.clone());
-                }
-            }
-        }
-
-        Self { canonical, reverse }
-    }
-
-    /// Return relative POSIX paths of all JS/TS modules that transitively import `relative`.
-    pub fn importers_of(&self, relative: &str) -> HashSet<String> {
-        let normalized = relative.replace('\\', "/");
-        let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
-        if !has_js_extension(Path::new(trimmed)) {
-            return HashSet::new();
-        }
-        let target = self
-            .canonical
-            .get(&lookup_key(trimmed))
-            .map(String::as_str)
-            .unwrap_or(trimmed);
-
-        let mut found: HashSet<String> = HashSet::new();
-        let mut pending: Vec<&str> = vec![target];
-        while let Some(current) = pending.pop() {
-            let Some(importers) = self.reverse.get(current) else {
-                continue;
-            };
-            for importer in importers {
-                if importer == target || found.contains(importer.as_str()) {
-                    continue;
-                }
-                found.insert(importer.clone());
-                pending.push(importer.as_str());
-            }
-        }
-        found
-    }
-}
-
-/// Per-run worker state caching the repository's `ImportGraph` and persistent runner fallback state.
+/// Per-run worker state caching the repository's alias-aware `ImportGraph`, persistent runner
+/// fallback state, and cross-file reusable Vitest worker pool.
 #[derive(Debug, Default)]
 pub struct WorkerContext {
     cached: Option<(PathBuf, ImportGraph)>,
     disabled_persistent_cwds: HashSet<PathBuf>,
     use_cache: bool,
+    pub(crate) reusable_pool: Option<ReusableVitestPool>,
+    batch_files: Vec<String>,
+    batch_probe_targets: Vec<BatchProbeTarget>,
 }
 
 impl WorkerContext {
@@ -761,6 +51,28 @@ impl WorkerContext {
         }
     }
 
+    /// Register all relative source files in a multi-file batch so reusable overlays can
+    /// pre-materialize every target file and its importers before Vitest caches symlink realpaths.
+    pub fn set_batch_files(&mut self, root: &Path, files: &[PathBuf]) {
+        let root_resolved = resolve_path(root);
+        self.batch_files = files
+            .iter()
+            .filter_map(|f| relative_posix(f, &root_resolved))
+            .collect();
+    }
+
+    pub(crate) fn batch_files(&self) -> &[String] {
+        &self.batch_files
+    }
+
+    pub(crate) fn set_batch_probe_targets(&mut self, targets: Vec<BatchProbeTarget>) {
+        self.batch_probe_targets = targets;
+    }
+
+    pub(crate) fn batch_probe_targets(&self) -> &[BatchProbeTarget] {
+        &self.batch_probe_targets
+    }
+
     pub(crate) fn is_persistent_disabled(&self, cwd: &Path) -> bool {
         self.disabled_persistent_cwds.contains(&resolve_path(cwd))
     }
@@ -769,1233 +81,121 @@ impl WorkerContext {
         self.disabled_persistent_cwds.insert(resolve_path(&cwd));
     }
 
-    /// Look up transitive JS/TS importers for `relative` under `root`, caching the graph per root.
-    pub fn importers_of(&mut self, root: &Path, relative: &str) -> HashSet<String> {
-        if !has_js_extension(Path::new(relative)) {
-            return HashSet::new();
-        }
+    fn ensure_graph(&mut self, root: &Path) -> (&PathBuf, &ImportGraph) {
         let root_resolved = if self.cached.as_ref().is_some_and(|(r, _)| r == root) {
             root.to_path_buf()
         } else {
             resolve_path(root)
         };
-        let needs_build = !self
-            .cached
-            .as_ref()
-            .is_some_and(|(r, _)| r == &root_resolved);
+        let needs_build = !self.cached.as_ref().is_some_and(|(r, _)| r == &root_resolved);
         if needs_build {
             let graph = ImportGraph::build_with_cache(&root_resolved, self.use_cache);
             self.cached = Some((root_resolved, graph));
         }
-        self.cached
-            .as_ref()
-            .map(|(_, graph)| graph.importers_of(relative))
-            .unwrap_or_default()
+        let (r, g) = self.cached.as_ref().expect("graph cached");
+        (r, g)
     }
-}
 
-/// Relative POSIX paths of JS/TS modules that reach `relative` via relative imports.
-pub fn importers_of(root: &Path, relative: &str) -> HashSet<String> {
-    if !has_js_extension(Path::new(relative)) {
-        return HashSet::new();
-    }
-    ImportGraph::build(root).importers_of(relative)
-}
-
-fn expand_directory(link: &Path, real_dir: &Path) -> std::io::Result<()> {
-    if !real_dir.is_dir() {
-        return Ok(());
-    }
-    remove_link_entry(link)?;
-    std::fs::create_dir_all(link)?;
-    for entry in std::fs::read_dir(real_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if is_skip_link(&name.to_string_lossy()) {
-            continue;
+    /// Look up transitive JS/TS/Vue importers with shortest BFS depth (resolving path aliases).
+    pub fn importers_with_depth(&mut self, root: &Path, relative: &str) -> HashMap<String, usize> {
+        if !has_js_extension(Path::new(relative)) {
+            return HashMap::new();
         }
-        let child = entry.path();
-        let dest = link.join(name);
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            symlink(&dest, &child)?;
-        } else {
-            create_os_symlink(&dest, &child, ft.is_dir())?;
+        let (_, graph) = self.ensure_graph(root);
+        graph.importers_with_depth(relative)
+    }
+
+    /// Look up transitive JS/TS/Vue importers for `relative` under `root`, caching the graph per root.
+    pub fn importers_of(&mut self, root: &Path, relative: &str) -> HashSet<String> {
+        self.importers_with_depth(root, relative).into_keys().collect()
+    }
+
+    /// Compute the exact minimal overlay importer subgraph `R(target) ∩ F(test_filters)` for a run
+    /// executing `test_filters` (paths relative to `cwd`).
+    pub fn overlay_importers_for_specs(
+        &mut self,
+        root: &Path,
+        target_rel: &str,
+        cwd: &Path,
+        test_filters: &[String],
+    ) -> HashSet<String> {
+        if !has_js_extension(Path::new(target_rel)) {
+            return HashSet::new();
         }
-    }
-    Ok(())
-}
-
-fn write_importer(worker: &Path, relative: &str, bytes: &[u8], root: &Path) -> std::io::Result<()> {
-    let mut real = root.to_path_buf();
-    let mut current = worker.to_path_buf();
-    let segments: Vec<&str> = relative.split('/').collect();
-    for &segment in &segments[..segments.len().saturating_sub(1)] {
-        real = real.join(segment);
-        current = current.join(segment);
-        let is_sym = std::fs::symlink_metadata(&current)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_sym {
-            expand_directory(&current, &real)?;
-        } else if !current.exists() {
-            std::fs::create_dir_all(&current)?;
+        let (root_resolved, graph) = self.ensure_graph(root);
+        if test_filters.is_empty() {
+            return graph.importers_of(target_rel);
         }
-    }
-
-    let destination = worker.join(relative);
-    let dest_is_sym = std::fs::symlink_metadata(&destination)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if dest_is_sym {
-        remove_link_entry(&destination)?;
-    } else if destination.exists() {
-        return Ok(());
-    }
-    std::fs::write(destination, bytes)
-}
-
-fn overlay(worker: &Path, root: &Path, relative: &str, original: &[u8]) -> std::io::Result<()> {
-    let segments: Vec<&str> = relative.split('/').collect();
-    for index in 0..segments.len().saturating_sub(1) {
-        let mut rel_dir = PathBuf::new();
-        for seg in &segments[..=index] {
-            rel_dir.push(seg);
-        }
-        let mut skip = HashSet::new();
-        skip.insert(segments[index + 1]);
-        link_children(&worker.join(&rel_dir), &root.join(&rel_dir), &skip)?;
-    }
-    let mut destination = worker.to_path_buf();
-    for seg in &segments {
-        destination.push(seg);
-    }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(destination, original)
-}
-
-struct WorkerOverlaySpec<'a> {
-    base: &'a Path,
-    root_resolved: &'a Path,
-    relative: &'a str,
-    original: &'a [u8],
-    count: usize,
-    importers: &'a HashSet<String>,
-    cwd: &'a Path,
-    extra_config: Option<&'a str>,
-}
-
-fn write_single_worker(
-    worker: PathBuf,
-    spec: &WorkerOverlaySpec<'_>,
-    first: &str,
-    configs: &[(String, Vec<u8>)],
-    importer_bytes: &[(&str, Vec<u8>)],
-    nested_configs: &[(String, Vec<u8>)],
-) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(&worker)?;
-    write_configs(&worker, configs)?;
-    let mut top_skip = HashSet::new();
-    top_skip.insert(first);
-    link_children(&worker, spec.root_resolved, &top_skip)?;
-    overlay(&worker, spec.root_resolved, spec.relative, spec.original)?;
-    for (importer, bytes) in importer_bytes {
-        write_importer(&worker, importer, bytes, spec.root_resolved)?;
-    }
-    for (nested_rel, bytes) in nested_configs {
-        write_importer(&worker, nested_rel, bytes, spec.root_resolved)?;
-    }
-    Ok(worker)
-}
-
-fn create_workers_with_extras(spec: &WorkerOverlaySpec<'_>) -> std::io::Result<Vec<PathBuf>> {
-    let first = spec.relative.split('/').next().unwrap_or(spec.relative);
-    let mut configs = read_configs(spec.root_resolved, spec.relative)?;
-    let nested_configs = read_nested_configs(spec.root_resolved, spec.relative, spec.cwd, spec.extra_config)?;
-    if let Some((rel, abs)) = spec
-        .extra_config
-        .and_then(|p| resolve_extra_config_rel(spec.root_resolved, spec.cwd, spec.relative, p))
-        && !rel.contains('/')
-        && !configs.iter().any(|(name, _)| name == &rel)
-    {
-        configs.push((rel, std::fs::read(&abs)?));
-    }
-    let mut sorted_importers: Vec<&str> = spec.importers.iter().map(String::as_str).collect();
-    sorted_importers.sort_unstable();
-    let importer_bytes: Vec<(&str, Vec<u8>)> = sorted_importers
-        .par_iter()
-        .map(|&rel| std::fs::read(spec.root_resolved.join(rel)).map(|bytes| (rel, bytes)))
-        .collect::<std::io::Result<Vec<_>>>()?;
-
-    (0..spec.count)
-        .into_par_iter()
-        .map(|index| {
-            let worker = spec.base.join(format!("worker-{index}"));
-            write_single_worker(worker, spec, first, &configs, &importer_bytes, &nested_configs)
-        })
-        .collect()
-}
-
-fn create_workers_with_importers(
-    base: &Path,
-    root_resolved: &Path,
-    relative: &str,
-    original: &[u8],
-    count: usize,
-    importers: &HashSet<String>,
-) -> std::io::Result<Vec<PathBuf>> {
-    create_workers_with_extras(&WorkerOverlaySpec {
-        base,
-        root_resolved,
-        relative,
-        original,
-        count,
-        importers,
-        cwd: root_resolved,
-        extra_config: None,
-    })
-}
-
-/// Create `count` parallel worker overlay directories under `base`.
-pub fn create_workers(
-    base: &Path,
-    root: &Path,
-    relative: &str,
-    original: &[u8],
-    count: usize,
-) -> std::io::Result<Vec<PathBuf>> {
-    let root_resolved = resolve_path(root);
-    let importers = importers_of(&root_resolved, relative);
-    create_workers_with_importers(base, &root_resolved, relative, original, count, &importers)
-}
-
-/// Map a real-tree `cwd` into the equivalent path inside `worker`.
-pub fn mapped_cwd(worker: &Path, root: &Path, cwd: &Path) -> PathBuf {
-    let resolved_root = resolve_path(root);
-    let resolved_cwd = resolve_path(cwd);
-    match resolved_cwd.strip_prefix(&resolved_root) {
-        Ok(rel) => resolve_path(&worker.join(rel)),
-        Err(_) => worker.to_path_buf(),
-    }
-}
-
-struct RestoreGuard<'a> {
-    destination: &'a Path,
-    original: &'a [u8],
-}
-
-impl Drop for RestoreGuard<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::write(self.destination, self.original);
-    }
-}
-
-/// Shared configuration for executing mutants across worker overlays.
-pub struct MutantRunConfig<'a> {
-    pub root: &'a Path,
-    pub original: &'a [u8],
-    pub command: &'a Command,
-    pub cwd: &'a Path,
-    pub timeout: f64,
-    pub file_key: &'a str,
-}
-
-struct SiteRunOutcome {
-    status: String,
-    label: &'static str,
-    seconds: f64,
-}
-
-/// Incremental persistence hook invoked by workers after each completed site.
-pub trait CheckpointSink: Sync {
-    fn record_outcome(&self, mutation_id: &str, status: &str);
-}
-
-pub(crate) struct FileExecutionRequest<'a> {
-    pub root: &'a Path,
-    pub source: &'a Path,
-    pub file_key: &'a str,
-    pub original: &'a [u8],
-    pub selected: &'a [Site],
-    pub plan: &'a TestPlan,
-    pub importers: &'a HashSet<String>,
-    pub timeout_policy: TimeoutPolicy,
-    pub max_workers: Option<usize>,
-    pub checkpoint: Option<&'a dyn CheckpointSink>,
-}
-
-#[derive(Debug)]
-pub(crate) enum PlanExecutionOutcome {
-    Completed { outcomes: HashMap<String, String> },
-    BaselineFailed {
-        command_display: String,
-        output_tail: String,
-    },
-    OverlayError(std::io::Error),
-}
-
-fn prepare_site_mutation(
-    directory: &Path,
-    site: &Site,
-    relative: &str,
-    file_key: &str,
-    original: &[u8],
-) -> Option<PathBuf> {
-    let slice_ok = original
-        .get(site.start..site.end)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        == Some(site.original.as_str());
-    if !slice_ok {
-        eprintln!(
-            "Skipped {}:{line} {desc}; source bytes moved",
-            file_key,
-            line = site.line,
-            desc = site.description()
-        );
-        return None;
-    }
-    let destination = directory.join(relative);
-    let mutated = apply_site_bytes(original, site.start, site.end, &site.mutant).ok()?;
-    std::fs::write(&destination, &mutated).ok()?;
-    Some(destination)
-}
-
-fn outcome_from_command(seconds: f64, timed_out: bool, code: i32) -> SiteRunOutcome {
-    if timed_out {
-        SiteRunOutcome {
-            status: "killed".to_string(),
-            label: "TIMEOUT",
-            seconds,
-        }
-    } else if code != 0 {
-        SiteRunOutcome {
-            status: "killed".to_string(),
-            label: "KILLED",
-            seconds,
-        }
-    } else {
-        SiteRunOutcome {
-            status: "survived".to_string(),
-            label: "SURVIVED",
-            seconds,
-        }
-    }
-}
-
-fn execute_site_impl<R: Runner>(
-    directory: &Path,
-    site: &Site,
-    relative: &str,
-    runner: &R,
-    cfg: &MutantRunConfig<'_>,
-    work_dir: &Path,
-    restore_after: bool,
-) -> SiteRunOutcome {
-    let Some(destination) =
-        prepare_site_mutation(directory, site, relative, cfg.file_key, cfg.original)
-    else {
-        return SiteRunOutcome {
-            status: "survived".to_string(),
-            label: "SKIPPED",
-            seconds: 0.0,
-        };
-    };
-    let _guard = restore_after.then(|| RestoreGuard {
-        destination: &destination,
-        original: cfg.original,
-    });
-    let result = runner.run(cfg.command, work_dir, Some(cfg.timeout));
-    outcome_from_command(result.seconds, result.timed_out, result.code)
-}
-
-pub fn execute_site<R: Runner>(
-    directory: &Path,
-    site: &Site,
-    relative: &str,
-    runner: &R,
-    cfg: &MutantRunConfig<'_>,
-) -> String {
-    let work_dir = mapped_cwd(directory, cfg.root, cfg.cwd);
-    execute_site_impl(directory, site, relative, runner, cfg, &work_dir, true).status
-}
-
-fn prune_empty_run_parents(base: &Path) {
-    if let Some(workers_dir) = base.parent()
-        && std::fs::remove_dir(workers_dir).is_ok()
-        && let Some(target_dir) = workers_dir.parent()
-    {
-        let _ = std::fs::remove_dir(target_dir);
-    }
-}
-
-struct RunDirCleanup<'a>(Option<&'a Path>);
-
-impl Drop for RunDirCleanup<'_> {
-    fn drop(&mut self) {
-        if let Some(base) = self.0 {
-            let _ = delete_tree(base);
-            prune_empty_run_parents(base);
-        }
-    }
-}
-
-struct ProgressTracker<'a> {
-    file_key: &'a str,
-    total: usize,
-    started: Instant,
-    completed: AtomicUsize,
-    killed: AtomicUsize,
-    survived: AtomicUsize,
-    timeout: AtomicUsize,
-    results: Mutex<Vec<(String, String)>>,
-    checkpoint: Option<&'a dyn CheckpointSink>,
-}
-
-impl<'a> ProgressTracker<'a> {
-    fn format_start(
-        file_key: &str,
-        total: usize,
-        count: usize,
-        baseline_seconds: Option<f64>,
-        mode_tag: Option<&str>,
-    ) -> String {
-        let site_word = if total == 1 { "site" } else { "sites" };
-        let worker_word = if count == 1 { "worker" } else { "workers" };
-        match (baseline_seconds, mode_tag) {
-            (Some(base_s), Some(tag)) => format!(
-                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s, {tag})"
-            ),
-            (Some(base_s), None) => format!(
-                "[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, baseline {base_s:.1}s)"
-            ),
-            (None, Some(tag)) => {
-                format!("[mutator] START {file_key} ({total} {site_word}, {count} {worker_word}, {tag})")
-            }
-            (None, None) => {
-                format!("[mutator] START {file_key} ({total} {site_word}, {count} {worker_word})")
-            }
-        }
-    }
-
-    fn new(
-        file_key: &'a str,
-        total: usize,
-        count: usize,
-        baseline_seconds: Option<f64>,
-        mode_tag: Option<&str>,
-        checkpoint: Option<&'a dyn CheckpointSink>,
-    ) -> Self {
-        eprintln!(
-            "{}",
-            Self::format_start(file_key, total, count, baseline_seconds, mode_tag)
-        );
-        Self {
-            file_key,
-            total,
-            started: Instant::now(),
-            completed: AtomicUsize::new(0),
-            killed: AtomicUsize::new(0),
-            survived: AtomicUsize::new(0),
-            timeout: AtomicUsize::new(0),
-            results: Mutex::new(Vec::with_capacity(total)),
-            checkpoint,
-        }
-    }
-
-    fn record_line(&self, site: &Site, outcome: SiteRunOutcome) -> String {
-        match outcome.label {
-            "KILLED" => {
-                self.killed.fetch_add(1, Ordering::Relaxed);
-            }
-            "TIMEOUT" => {
-                self.timeout.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                self.survived.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let done = self.completed.fetch_add(1, Ordering::AcqRel) + 1;
-        let line = format!(
-            "[mutator] [{done}/{}] {:<8} {}:{} {} ({:.1}s)",
-            self.total,
-            outcome.label,
-            self.file_key,
-            site.line,
-            site.description(),
-            outcome.seconds,
-        );
-        {
-            let mut out_guard = self.results.lock().expect("results lock");
-            out_guard.push((site.mutation_id.clone(), outcome.status.clone()));
-        }
-        if let Some(sink) = self.checkpoint {
-            sink.record_outcome(&site.mutation_id, &outcome.status);
-        }
-        line
-    }
-
-    fn record(&self, site: &Site, outcome: SiteRunOutcome) {
-        eprintln!("{}", self.record_line(site, outcome));
-    }
-
-    fn finish_summary(&self, elapsed_s: f64) -> String {
-        format!(
-            "[mutator] DONE  {} (killed={}, survived={}, timeout={}, elapsed={:.1}s)",
-            self.file_key,
-            self.killed.load(Ordering::Relaxed),
-            self.survived.load(Ordering::Relaxed),
-            self.timeout.load(Ordering::Relaxed),
-            elapsed_s,
-        )
-    }
-
-    fn finish(self, outcomes: &mut HashMap<String, String>) {
-        eprintln!("{}", self.finish_summary(self.started.elapsed().as_secs_f64()));
-        for (id, status) in self.results.into_inner().expect("results unwrap") {
-            outcomes.insert(id, status);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_subprocess_pool<R: Runner + Sync>(
-    source: &Path,
-    sites: &[Site],
-    max_workers: Option<usize>,
-    runner: &R,
-    cfg: &MutantRunConfig<'_>,
-    outcomes: &mut HashMap<String, String>,
-    importers: &HashSet<String>,
-    baseline_seconds: Option<f64>,
-    checkpoint: Option<&dyn CheckpointSink>,
-    extra_config: Option<&str>,
-) -> std::io::Result<()> {
-    if sites.is_empty() {
-        return Ok(());
-    }
-    let root_resolved = resolve_path(cfg.root);
-    let base = acquire_run_dir(&root_resolved)?;
-    let mut cleanup = RunDirCleanup(Some(&base));
-
-    let relative = relative_posix(source, &root_resolved)
-        .ok_or_else(|| std::io::Error::other("source is outside project root"))?;
-    let count = worker_count(sites.len(), max_workers);
-    let directories = create_workers_with_extras(&WorkerOverlaySpec {
-        base: &base,
-        root_resolved: &root_resolved,
-        relative: &relative,
-        original: cfg.original,
-        count,
-        importers,
-        cwd: cfg.cwd,
-        extra_config,
-    })?;
-
-    let tracker = ProgressTracker::new(
-        cfg.file_key,
-        sites.len(),
-        count,
-        baseline_seconds,
-        None,
-        checkpoint,
-    );
-    let queue: Mutex<VecDeque<&Site>> = Mutex::new(sites.iter().collect());
-
-    std::thread::scope(|scope| {
-        for directory in &directories {
-            let queue_ref = &queue;
-            let tracker_ref = &tracker;
-            let rel_ref = relative.as_str();
-            let work_dir = mapped_cwd(directory, &root_resolved, cfg.cwd);
-            scope.spawn(move || {
-                loop {
-                    let next_site = {
-                        let mut guard = queue_ref.lock().expect("queue lock");
-                        guard.pop_front()
-                    };
-                    let Some(site) = next_site else {
-                        break;
-                    };
-                    if runner.is_verbose() {
-                        eprintln!("{}:{} {}", cfg.file_key, site.line, site.description());
-                    }
-                    let outcome =
-                        execute_site_impl(directory, site, rel_ref, runner, cfg, &work_dir, false);
-                    tracker_ref.record(site, outcome);
-                }
-            });
-        }
-    });
-
-    tracker.finish(outcomes);
-    cleanup.0 = None;
-    delete_tree(&base)?;
-    prune_empty_run_parents(&base);
-    Ok(())
-}
-
-/// Mutate `sites` in parallel overlays of `root`, reusing `ctx`'s cached import graph across files.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_mutants_with_context<R: Runner + Sync>(
-    source: &Path,
-    sites: &[Site],
-    max_workers: Option<usize>,
-    runner: &R,
-    cfg: &MutantRunConfig<'_>,
-    outcomes: &mut HashMap<String, String>,
-    ctx: &mut WorkerContext,
-    baseline_seconds: Option<f64>,
-) -> std::io::Result<()> {
-    if sites.is_empty() {
-        return Ok(());
-    }
-    let root_resolved = resolve_path(cfg.root);
-    let relative = relative_posix(source, &root_resolved)
-        .ok_or_else(|| std::io::Error::other("source is outside project root"))?;
-    let importers = ctx.importers_of(&root_resolved, &relative);
-    run_subprocess_pool(
-        source,
-        sites,
-        max_workers,
-        runner,
-        cfg,
-        outcomes,
-        &importers,
-        baseline_seconds,
-        None,
-        None,
-    )
-}
-
-fn tail_lines(output: &str, count: usize) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    let start = lines.len().saturating_sub(count);
-    lines[start..].join("\n")
-}
-
-fn resolve_subprocess_baseline<R: Runner>(
-    baselines: &mut BaselineCache,
-    key: BaselineKey,
-    runner: &R,
-    command: &Command,
-    cwd: &Path,
-) -> (bool, f64, String) {
-    if let Some(entry) = baselines.get(&key) {
-        return entry.clone();
-    }
-    let res = runner.run(command, cwd, None);
-    let entry = if res.code == 0 {
-        (true, res.seconds, String::new())
-    } else {
-        (false, res.seconds, tail_lines(&res.output, 20))
-    };
-    baselines.insert(key, entry.clone());
-    entry
-}
-
-fn execute_subprocess_plan<R: Runner + Sync>(
-    req: &FileExecutionRequest<'_>,
-    runner: &R,
-    baselines: &mut BaselineCache,
-    command: &Command,
-    cwd: &Path,
-    extra_config: Option<&str>,
-) -> PlanExecutionOutcome {
-    let key = (
-        crate::runner::command_key(command),
-        cwd.to_string_lossy().into_owned(),
-    );
-    let (ok, seconds, tail) = resolve_subprocess_baseline(baselines, key, runner, command, cwd);
-    if !ok {
-        return PlanExecutionOutcome::BaselineFailed {
-            command_display: display_command(command),
-            output_tail: tail,
-        };
-    }
-    let timeout = req.timeout_policy.compute_mutant(seconds);
-    let cfg = MutantRunConfig {
-        root: req.root,
-        original: req.original,
-        command,
-        cwd,
-        timeout,
-        file_key: req.file_key,
-    };
-    let mut outcomes = HashMap::new();
-    match run_subprocess_pool(
-        req.source,
-        req.selected,
-        req.max_workers,
-        runner,
-        &cfg,
-        &mut outcomes,
-        req.importers,
-        Some(seconds),
-        req.checkpoint,
-        extra_config,
-    ) {
-        Ok(()) => PlanExecutionOutcome::Completed { outcomes },
-        Err(err) => PlanExecutionOutcome::OverlayError(err),
-    }
-}
-
-enum BaselineProbe {
-    Ready {
-        worker: Option<Box<VitestWorker>>,
-        seconds: f64,
-        config: Box<VitestConfig>,
-        fallback: Command,
-    },
-    TestFailed {
-        command_display: String,
-        output_tail: String,
-    },
-    FallbackToSubprocess {
-        reason: String,
-        record_cwd_disable: bool,
-        fallback: Command,
-    },
-}
-
-#[allow(clippy::too_many_arguments)]
-fn can_widen_filter(source: FilterSource) -> bool {
-    matches!(source, FilterSource::ImportGraph | FilterSource::RelatedFallback)
-}
-
-fn handle_probe_no_specs(
-    mut worker: VitestWorker,
-    active_config: &mut VitestConfig,
-    active_fallback: &mut Command,
-    unfiltered_fallback: &Command,
-    boot_timeout: f64,
-) -> Result<VitestWorker, BaselineProbe> {
-    if !can_widen_filter(active_config.filter_source) {
-        worker.close();
-        return Err(BaselineProbe::FallbackToSubprocess {
-            reason: "explicit filter matched 0 specs".into(),
-            record_cwd_disable: false,
-            fallback: active_fallback.clone(),
-        });
-    }
-    match worker.widen_to_unfiltered(boot_timeout) {
-        Ok(()) => {
-            active_config.test_filters.clear();
-            active_config.filter_source = FilterSource::Unfiltered;
-            active_config.related_source = None;
-            *active_fallback = unfiltered_fallback.clone();
-            Ok(worker)
-        }
-        Err(err) => {
-            worker.close();
-            Err(BaselineProbe::FallbackToSubprocess {
-                reason: err.to_string(),
-                record_cwd_disable: true,
-                fallback: unfiltered_fallback.clone(),
-            })
-        }
-    }
-}
-
-enum BaselineDisposition {
-    ReadyWithWorker {
-        seconds: f64,
-        config: Box<VitestConfig>,
-        fallback: Command,
-    },
-    CloseAndReturn(BaselineProbe),
-    ReturnWithoutClose(BaselineProbe),
-}
-
-fn classify_baseline_outcome(
-    outcome: Result<VitestRunOutcome, crate::vitest::VitestDriverError>,
-    baseline_key: BaselineKey,
-    active_config: VitestConfig,
-    active_fallback: Command,
-    baselines: &mut BaselineCache,
-) -> BaselineDisposition {
-    match outcome {
-        Ok(VitestRunOutcome::Completed { passed: true, seconds, .. }) => {
-            baselines.insert(baseline_key, (true, seconds, String::new()));
-            BaselineDisposition::ReadyWithWorker {
-                seconds,
-                config: Box::new(active_config),
-                fallback: active_fallback,
-            }
-        }
-        Ok(VitestRunOutcome::Completed { passed: false, failed_tests, seconds, output_tail, .. })
-            if failed_tests > 0 =>
-        {
-            baselines.insert(baseline_key, (false, seconds, output_tail.clone()));
-            BaselineDisposition::CloseAndReturn(BaselineProbe::TestFailed {
-                command_display: display_command(&active_fallback),
-                output_tail,
-            })
-        }
-        Ok(VitestRunOutcome::Completed { output_tail, .. }) => {
-            let reason = if output_tail.is_empty() {
-                "Vitest baseline crashed with 0 test failures".into()
+        let cwd_resolved = resolve_path(cwd);
+        let mut spec_rels = Vec::with_capacity(test_filters.len());
+        for filter in test_filters {
+            let joined = cwd_resolved.join(filter);
+            if let Some(rel) = relative_posix(&joined, root_resolved) {
+                spec_rels.push(rel);
             } else {
-                tail_lines(&output_tail, 3)
-            };
-            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess {
-                reason,
-                record_cwd_disable: true,
-                fallback: active_fallback,
-            })
-        }
-        Ok(VitestRunOutcome::TimedOut { seconds }) => {
-            BaselineDisposition::ReturnWithoutClose(BaselineProbe::FallbackToSubprocess {
-                reason: format!("Vitest baseline timed out after {seconds:.1}s"),
-                record_cwd_disable: false,
-                fallback: active_fallback,
-            })
-        }
-        Err(err) => BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess {
-            reason: err.to_string(),
-            record_cwd_disable: true,
-            fallback: active_fallback,
-        }),
-    }
-}
-
-fn classify_baseline_run(
-    worker: VitestWorker,
-    outcome: Result<VitestRunOutcome, crate::vitest::VitestDriverError>,
-    baseline_key: BaselineKey,
-    active_config: VitestConfig,
-    active_fallback: Command,
-    baselines: &mut BaselineCache,
-) -> BaselineProbe {
-    match classify_baseline_outcome(outcome, baseline_key, active_config, active_fallback, baselines) {
-        BaselineDisposition::ReadyWithWorker { seconds, config, fallback } => BaselineProbe::Ready {
-            worker: Some(Box::new(worker)),
-            seconds,
-            config,
-            fallback,
-        },
-        BaselineDisposition::CloseAndReturn(probe) => {
-            worker.close();
-            probe
-        }
-        BaselineDisposition::ReturnWithoutClose(probe) => probe,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn probe_vitest_baseline(
-    driver_path: &Path,
-    worker_root: &Path,
-    work_dir: &Path,
-    baseline_key: BaselineKey,
-    initial_config: &VitestConfig,
-    initial_fallback: &Command,
-    unfiltered_fallback: &Command,
-    boot_timeout: f64,
-    verbose: bool,
-    baselines: &mut BaselineCache,
-) -> BaselineProbe {
-    if let Some((ok, seconds, tail)) = baselines.get(&baseline_key) {
-        return if !*ok {
-            BaselineProbe::TestFailed {
-                command_display: display_command(initial_fallback),
-                output_tail: tail.clone(),
-            }
-        } else {
-            BaselineProbe::Ready {
-                worker: None,
-                seconds: *seconds,
-                config: Box::new(initial_config.clone()),
-                fallback: initial_fallback.clone(),
-            }
-        };
-    }
-
-    let mut active_config = initial_config.clone();
-    let mut active_fallback = initial_fallback.clone();
-    let mut worker = match VitestWorker::spawn(
-        driver_path,
-        worker_root,
-        work_dir,
-        &active_config,
-        boot_timeout,
-        verbose,
-    ) {
-        Ok(SpawnOutcome::Ready(w)) => w,
-        Ok(SpawnOutcome::NoSpecs(w)) => match handle_probe_no_specs(
-            w,
-            &mut active_config,
-            &mut active_fallback,
-            unfiltered_fallback,
-            boot_timeout,
-        ) {
-            Ok(widened) => widened,
-            Err(early) => return early,
-        },
-        Err(err) => {
-            return BaselineProbe::FallbackToSubprocess {
-                reason: err.to_string(),
-                record_cwd_disable: true,
-                fallback: active_fallback,
-            };
-        }
-    };
-
-    let outcome = worker.run_baseline(None);
-    classify_baseline_run(
-        worker,
-        outcome,
-        baseline_key,
-        active_config,
-        active_fallback,
-        baselines,
-    )
-}
-
-struct PersistentSlot {
-    driver_path: PathBuf,
-    worker_root: PathBuf,
-    work_dir: PathBuf,
-    config: VitestConfig,
-    fallback: Command,
-    unfiltered_fallback: Command,
-    boot_timeout: f64,
-    mutant_timeout: f64,
-    verbose: bool,
-    worker: Option<VitestWorker>,
-    restarts: usize,
-    fallen_back: bool,
-}
-
-impl PersistentSlot {
-    const MAX_CRASH_RESTARTS: usize = 2;
-
-    fn widen_after_no_specs(&mut self, mut worker: VitestWorker) -> Result<VitestWorker, String> {
-        if can_widen_filter(self.config.filter_source)
-            && worker.widen_to_unfiltered(self.boot_timeout).is_ok()
-        {
-            self.config.test_filters.clear();
-            self.config.filter_source = FilterSource::Unfiltered;
-            self.config.related_source = None;
-            self.fallback = self.unfiltered_fallback.clone();
-            Ok(worker)
-        } else {
-            worker.close();
-            Err("matched 0 specs in worker".into())
-        }
-    }
-
-    fn spawn_worker_with_widen(&mut self) -> Result<VitestWorker, String> {
-        match VitestWorker::spawn(
-            &self.driver_path,
-            &self.worker_root,
-            &self.work_dir,
-            &self.config,
-            self.boot_timeout,
-            self.verbose,
-        ) {
-            Ok(SpawnOutcome::Ready(w)) => Ok(w),
-            Ok(SpawnOutcome::NoSpecs(w)) => self.widen_after_no_specs(w),
-            Err(err) => Err(err.to_string()),
-        }
-    }
-
-    fn ensure_worker(&mut self) -> Result<&mut VitestWorker, String> {
-        if self.worker.is_none() {
-            let w = self.spawn_worker_with_widen()?;
-            self.worker = Some(w);
-        }
-        self.worker.as_mut().ok_or_else(|| "missing worker".to_string())
-    }
-
-    fn handle_mutant_run_result(
-        &mut self,
-        res: Result<VitestRunOutcome, crate::vitest::VitestDriverError>,
-    ) -> Option<SiteRunOutcome> {
-        match res {
-            Ok(VitestRunOutcome::Completed { passed, seconds, dirty, .. }) => {
-                if dirty && let Some(w) = self.worker.take() {
-                    w.close();
-                }
-                let (status, label) = if passed { ("survived", "SURVIVED") } else { ("killed", "KILLED") };
-                Some(SiteRunOutcome { status: status.into(), label, seconds })
-            }
-            Ok(VitestRunOutcome::TimedOut { seconds }) => {
-                self.worker = None;
-                Some(SiteRunOutcome { status: "killed".into(), label: "TIMEOUT", seconds })
-            }
-            Err(err) => {
-                self.worker = None;
-                self.restarts += 1;
-                if self.restarts > Self::MAX_CRASH_RESTARTS {
-                    self.fallen_back = true;
-                    eprintln!("[mutator] WARN: persistent Vitest crashed repeatedly ({err}); worker falling back to subprocess.");
-                }
-                None
+                return graph.importers_of(target_rel);
             }
         }
-    }
-
-    fn run_persistent_attempt(
-        &mut self,
-        relative: &str,
-        destination: &Path,
-    ) -> Option<SiteRunOutcome> {
-        let mutant_timeout = self.mutant_timeout;
-        let worker = match self.ensure_worker() {
-            Ok(w) => w,
-            Err(reason) => {
-                self.fallen_back = true;
-                eprintln!("[mutator] WARN: persistent Vitest worker failed ({reason}); falling back to subprocess.");
-                return None;
-            }
-        };
-        let res = worker.run_mutant(relative, destination, mutant_timeout);
-        self.handle_mutant_run_result(res)
-    }
-
-    fn run_site<R: Runner>(
-        &mut self,
-        runner: &R,
-        site: &Site,
-        relative: &str,
-        file_key: &str,
-        original: &[u8],
-    ) -> SiteRunOutcome {
-        let Some(destination) =
-            prepare_site_mutation(&self.worker_root, site, relative, file_key, original)
-        else {
-            return SiteRunOutcome {
-                status: "survived".to_string(),
-                label: "SKIPPED",
-                seconds: 0.0,
-            };
-        };
-
-        if !self.fallen_back
-            && let Some(outcome) = self.run_persistent_attempt(relative, &destination)
-        {
-            return outcome;
-        }
-        let res = runner.run(&self.fallback, &self.work_dir, Some(self.mutant_timeout));
-        outcome_from_command(res.seconds, res.timed_out, res.code)
-    }
-
-    fn close(mut self) {
-        if let Some(w) = self.worker.take() {
-            w.close();
-        }
+        graph.overlay_importers_for_specs(target_rel, &spec_rels)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_persistent_worker_threads<R: Runner + Sync>(
-    directories: &[PathBuf],
-    driver_path: &Path,
-    root_resolved: &Path,
-    cwd: &Path,
-    relative: &str,
-    req: &FileExecutionRequest<'_>,
-    runner: &R,
-    active_config: &VitestConfig,
-    active_fallback: &Command,
-    unfiltered_fallback: &Command,
-    boot_timeout: f64,
-    mutant_timeout: f64,
-    mut prebooted: Option<Box<VitestWorker>>,
-    tracker: &ProgressTracker<'_>,
-) {
-    let queue: Mutex<VecDeque<&Site>> = Mutex::new(req.selected.iter().collect());
-    let mut slots: Vec<PersistentSlot> = directories
-        .iter()
-        .enumerate()
-        .map(|(idx, directory)| PersistentSlot {
-            driver_path: driver_path.to_path_buf(),
-            worker_root: directory.clone(),
-            work_dir: mapped_cwd(directory, root_resolved, cwd),
-            config: active_config.clone(),
-            fallback: active_fallback.clone(),
-            unfiltered_fallback: unfiltered_fallback.clone(),
-            boot_timeout,
-            mutant_timeout,
-            verbose: runner.is_verbose(),
-            worker: if idx == 0 { prebooted.take().map(|w| *w) } else { None },
-            restarts: 0,
-            fallen_back: false,
-        })
-        .collect();
-
-    std::thread::scope(|scope| {
-        for slot in &mut slots {
-            let queue_ref = &queue;
-            scope.spawn(move || {
-                loop {
-                    let Some(site) = queue_ref.lock().expect("queue lock").pop_front() else {
-                        break;
-                    };
-                    if runner.is_verbose() {
-                        eprintln!("{}:{} {}", req.file_key, site.line, site.description());
-                    }
-                    let outcome = slot.run_site(runner, site, relative, req.file_key, req.original);
-                    tracker.record(site, outcome);
-                }
-            });
-        }
-    });
-    for slot in slots {
-        slot.close();
-    }
-}
-
-struct PreparedPersistentWorkspace {
-    root_resolved: PathBuf,
-    relative: String,
-    base: PathBuf,
-    directories: Vec<PathBuf>,
-    driver_path: PathBuf,
-    count: usize,
-}
-
-fn prepare_persistent_workspace(
-    req: &FileExecutionRequest<'_>,
-    cwd: &Path,
-    extra_config: Option<&str>,
-) -> Result<PreparedPersistentWorkspace, PlanExecutionOutcome> {
-    let root_resolved = resolve_path(req.root);
-    let Some(relative) = relative_posix(req.source, &root_resolved) else {
-        return Err(PlanExecutionOutcome::OverlayError(std::io::Error::other(
-            "source is outside project root",
-        )));
-    };
-    let base = acquire_run_dir(&root_resolved).map_err(PlanExecutionOutcome::OverlayError)?;
-    let count = worker_count(req.selected.len(), req.max_workers);
-    let spec = WorkerOverlaySpec {
-        base: &base,
-        root_resolved: &root_resolved,
-        relative: &relative,
-        original: req.original,
-        count,
-        importers: req.importers,
-        cwd,
-        extra_config,
-    };
-    let directories = match create_workers_with_extras(&spec) {
-        Ok(dirs) => dirs,
-        Err(err) => {
-            let _ = delete_tree(&base);
-            prune_empty_run_parents(&base);
-            return Err(PlanExecutionOutcome::OverlayError(err));
-        }
-    };
-    let driver_path = match crate::vitest::write_driver_script(&base) {
-        Ok(p) => p,
-        Err(err) => {
-            let _ = delete_tree(&base);
-            prune_empty_run_parents(&base);
-            return Err(PlanExecutionOutcome::OverlayError(err));
-        }
-    };
-    Ok(PreparedPersistentWorkspace {
-        root_resolved,
-        relative,
-        base,
-        directories,
-        driver_path,
-        count,
-    })
-}
-
-fn finish_persistent_workspace(
-    base: &Path,
-    mut cleanup: RunDirCleanup<'_>,
-    tracker: ProgressTracker<'_>,
-) -> PlanExecutionOutcome {
-    let mut outcomes = HashMap::new();
-    tracker.finish(&mut outcomes);
-    cleanup.0 = None;
-    if let Err(err) = delete_tree(base) {
-        return PlanExecutionOutcome::OverlayError(err);
-    }
-    prune_empty_run_parents(base);
-    PlanExecutionOutcome::Completed { outcomes }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_vitest_persistent_plan<R: Runner + Sync>(
-    req: &FileExecutionRequest<'_>,
-    runner: &R,
-    baselines: &mut BaselineCache,
+fn add_batch_overlay_importers(
     ctx: &mut WorkerContext,
-    config: &VitestConfig,
-    fallback: &Command,
-    unfiltered_fallback: &Command,
+    root_resolved: &Path,
+    relative: &str,
     cwd: &Path,
-) -> PlanExecutionOutcome {
-    if !runner.allows_persistent_sessions() || ctx.is_persistent_disabled(cwd) {
-        return execute_subprocess_plan(req, runner, baselines, fallback, cwd, config.config_file.as_deref());
-    }
-    let ws = match prepare_persistent_workspace(req, cwd, config.config_file.as_deref()) {
-        Ok(ws) => ws,
-        Err(early) => return early,
-    };
-    let cleanup = RunDirCleanup(Some(&ws.base));
-    let boot_timeout = req.timeout_policy.persistent_boot();
-    let work_dir_0 = mapped_cwd(&ws.directories[0], &ws.root_resolved, cwd);
-    let probe = probe_vitest_baseline(
-        &ws.driver_path,
-        &ws.directories[0],
-        &work_dir_0,
-        req.plan.baseline_key(),
-        config,
-        fallback,
-        unfiltered_fallback,
-        boot_timeout,
-        runner.is_verbose(),
-        baselines,
-    );
-    let (prebooted, baseline_seconds, active_config, active_fallback) = match probe {
-        BaselineProbe::Ready { worker, seconds, config, fallback } => (worker, seconds, config, fallback),
-        BaselineProbe::TestFailed { command_display, output_tail } => {
-            drop(cleanup);
-            return PlanExecutionOutcome::BaselineFailed { command_display, output_tail };
+    tier_cfg: &VitestConfig,
+    batch_list: &[String],
+    set: &mut HashSet<String>,
+) {
+    for bf in batch_list {
+        if bf != relative {
+            set.insert(bf.clone());
         }
-        BaselineProbe::FallbackToSubprocess { reason, record_cwd_disable, fallback: fb } => {
-            eprintln!("[mutator] WARN: persistent Vitest unavailable ({reason}); falling back to subprocess.");
-            if record_cwd_disable {
-                ctx.disable_persistent(cwd.to_path_buf());
+        let bf_imps = if tier_cfg.test_filters.is_empty() {
+            ctx.importers_of(root_resolved, bf)
+        } else {
+            ctx.overlay_importers_for_specs(root_resolved, bf, cwd, &tier_cfg.test_filters)
+        };
+        for imp in bf_imps {
+            if imp != relative {
+                set.insert(imp);
             }
-            drop(cleanup);
-            return execute_subprocess_plan(req, runner, baselines, &fb, cwd, config.config_file.as_deref());
         }
-    };
+    }
+}
 
-    let mutant_timeout = req.timeout_policy.compute_mutant(baseline_seconds);
-    let tracker = ProgressTracker::new(
-        req.file_key,
-        req.selected.len(),
-        ws.count,
-        Some(baseline_seconds),
-        Some("vitest-persistent"),
-        req.checkpoint,
-    );
-    run_persistent_worker_threads(
-        &ws.directories,
-        &ws.driver_path,
-        &ws.root_resolved,
-        cwd,
-        &ws.relative,
-        req,
-        runner,
-        &active_config,
-        &active_fallback,
-        unfiltered_fallback,
-        boot_timeout,
-        mutant_timeout,
-        prebooted,
-        &tracker,
-    );
-    finish_persistent_workspace(&ws.base, cleanup, tracker)
+fn compute_tier_overlays(
+    ctx: &mut WorkerContext,
+    root_resolved: &Path,
+    relative: &str,
+    cwd: &Path,
+    tiers: &[VitestConfig],
+    fallback_importers: &HashSet<String>,
+) -> Vec<HashSet<String>> {
+    let batch_list = ctx.batch_files().to_vec();
+    let mut per_tier = Vec::with_capacity(tiers.len());
+    for (tier_i, tier_cfg) in tiers.iter().enumerate() {
+        let mut set = if tier_cfg.test_filters.is_empty() {
+            fallback_importers.clone()
+        } else {
+            ctx.overlay_importers_for_specs(root_resolved, relative, cwd, &tier_cfg.test_filters)
+        };
+        if tier_i == 0 && batch_list.len() > 1 {
+            add_batch_overlay_importers(
+                ctx,
+                root_resolved,
+                relative,
+                cwd,
+                tier_cfg,
+                &batch_list,
+                &mut set,
+            );
+        }
+        per_tier.push(set);
+    }
+    per_tier
 }
 
 /// Unified per-file execution: runs baseline + overlays + parallel workers with automatic fallback.
@@ -2019,17 +219,63 @@ pub(crate) fn execute_file_plan<R: Runner + Sync>(
             fallback,
             unfiltered_fallback,
             cwd,
-        } => execute_vitest_persistent_plan(
+        } => dispatch_vitest_persistent(
             req,
+            &VitestPlanInput {
+                config,
+                fallback,
+                unfiltered_fallback,
+                cwd,
+            },
             runner,
             baselines,
             ctx,
-            config,
-            fallback,
-            unfiltered_fallback,
-            cwd,
         ),
     }
+}
+
+fn dispatch_vitest_persistent<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    plan: &VitestPlanInput<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+    ctx: &mut WorkerContext,
+) -> PlanExecutionOutcome {
+    if !runner.allows_persistent_sessions() || ctx.is_persistent_disabled(plan.cwd) {
+        return execute_subprocess_plan(
+            req,
+            runner,
+            baselines,
+            plan.fallback,
+            plan.cwd,
+            plan.config.config_file.as_deref(),
+        );
+    }
+    let root_resolved = resolve_path(req.root);
+    let Some(relative) = relative_posix(req.source, &root_resolved) else {
+        return PlanExecutionOutcome::OverlayError(std::io::Error::other(
+            "source is outside project root",
+        ));
+    };
+    let tiers = build_execution_tiers(req.tiered_specs.as_ref(), plan.config, req.full_graph);
+    let tier_overlays =
+        compute_tier_overlays(ctx, &root_resolved, &relative, plan.cwd, &tiers, req.importers);
+    let batch_targets = ctx.batch_probe_targets().to_vec();
+    let mut persistent_disabled = false;
+    let outcome = {
+        let mut resources = SessionResources {
+            pool: &mut ctx.reusable_pool,
+            persistent_disabled: &mut persistent_disabled,
+            tiers: &tiers,
+            tier_overlays: &tier_overlays,
+            batch_targets: &batch_targets,
+        };
+        execute_vitest_persistent_plan(req, plan, &mut resources, runner, baselines)
+    };
+    if persistent_disabled {
+        ctx.disable_persistent(plan.cwd.to_path_buf());
+    }
+    outcome
 }
 
 /// Mutate `sites` in parallel overlays of `root`, storing statuses in `outcomes`.
@@ -2041,23 +287,42 @@ pub fn run_mutants<R: Runner + Sync>(
     cfg: &MutantRunConfig<'_>,
     outcomes: &mut HashMap<String, String>,
 ) -> std::io::Result<()> {
+    if sites.is_empty() {
+        return Ok(());
+    }
     let mut ctx = WorkerContext::new();
-    run_mutants_with_context(
+    let root_resolved = resolve_path(cfg.root);
+    let relative = relative_posix(source, &root_resolved)
+        .ok_or_else(|| std::io::Error::other("source is outside project root"))?;
+    let importers = ctx.importers_of(&root_resolved, &relative);
+    let pool_args = SubprocessPoolArgs {
         source,
         sites,
         max_workers,
-        runner,
         cfg,
-        outcomes,
-        &mut ctx,
-        None,
-    )
+        importers: &importers,
+        baseline_seconds: None,
+        checkpoint: None,
+        extra_config: None,
+    };
+    run_subprocess_pool(&pool_args, runner, outcomes)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
-    use crate::runner::CommandResult;
+    use crate::overlay::{
+        ProgressTracker, SiteRunOutcome, WorkerOverlaySpec, create_workers_with_extras,
+        execute_site_impl, outcome_from_command, read_configs, read_nested_configs,
+        resolve_extra_config_rel, resolve_subprocess_baseline, tail_lines, worker_count_for,
+        write_overlay_file,
+    };
+    use crate::routing::TieredSpecs;
+    use crate::runner::{Command, CommandResult, TimeoutPolicy};
+    use crate::vitest::{FilterSource, VitestLauncher};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2066,6 +331,41 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn write_fake_vitest_pkg(root: &Path, pkg_name: &str, node_mjs: &str) {
+        std::fs::create_dir_all(root.join("node_modules/vitest")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"{pkg_name}","type":"module"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("node_modules/vitest/package.json"),
+            r#"{"name":"vitest","type":"module","exports":{"./node":"./node.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("node_modules/vitest/node.mjs"), node_mjs).unwrap();
+    }
+
+    fn sample_vitest_config(filters: Vec<String>, source: FilterSource) -> VitestConfig {
+        VitestConfig {
+            test_filters: filters,
+            filter_source: source,
+            related_source: None,
+            launcher: VitestLauncher::VitestCli,
+            config_file: None,
+            projects: Vec::new(),
+            test_name_pattern: None,
+            environment: None,
+            pool: None,
+            isolate: None,
+            globals: None,
+            dir: None,
+            vitest_root: None,
+            pass_with_no_tests: false,
+            test_timeout_ms: None,
+        }
     }
 
     struct FakeRunner(std::sync::Arc<Mutex<Vec<Vec<u8>>>>, PathBuf);
@@ -2190,7 +490,7 @@ mod tests {
         for (code, timed_out, seconds, expected_status, expected_label) in [
             (1, false, 1.25, "killed", "KILLED"),
             (0, false, 0.5, "survived", "SURVIVED"),
-            (0, true, 2.0, "killed", "TIMEOUT"),
+            (0, true, 2.0, "timeout", "TIMEOUT"),
         ] {
             let runner = StubOutcomeRunner {
                 code,
@@ -2332,15 +632,12 @@ mod tests {
         assert!(graph.importers_of("src/app.py").is_empty());
 
         let mut ctx = WorkerContext::new();
-        // Non-JS target stays lazy (no graph built).
         assert!(ctx.importers_of(&root, "src/app.py").is_empty());
         assert!(ctx.cached.is_none());
 
-        // First JS target builds and caches graph under resolved root.
         assert_eq!(ctx.importers_of(&root, "src/a.ts"), a_importers);
         assert!(ctx.cached.is_some());
 
-        // Delete a.ts-unrelated edge on disk? Reuse proves cached graph returns prior state without rescanning.
         std::fs::remove_file(root.join("src").join("sub").join("leaf.ts")).unwrap();
         assert_eq!(ctx.importers_of(&root, "src/a.ts"), a_importers);
 
@@ -2369,8 +666,6 @@ mod tests {
         assert!(cache_file.is_file());
         let cache_bytes = std::fs::read(&cache_file).unwrap();
 
-        // Replace `src/b.ts` with non-UTF-8 bytes of identical length and mtime so a warm hit
-        // proves file contents are not read from disk and the cache file is not rewritten.
         let b_mtime = std::fs::metadata(&b).unwrap().modified().unwrap();
         let invalid = vec![0xFFu8; b_src.len()];
         std::fs::write(&b, &invalid).unwrap();
@@ -2388,8 +683,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(&cache_file).unwrap(), cache_bytes);
 
-        // Restoring `src/b.ts` and deleting `src/a.ts` updates resolved edges immediately even
-        // though `src/b.ts` keeps its cached specifiers.
         std::fs::write(&b, b_src).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
@@ -2401,7 +694,6 @@ mod tests {
         let after_delete = ImportGraph::build_with_cache_path(&root, Some(&cache_file));
         assert!(after_delete.importers_of("src/a.ts").is_empty());
 
-        // Re-creating `src/a.ts` and removing the import from `src/b.ts` invalidates `b`'s cache.
         std::fs::write(&a, a_src).unwrap();
         std::fs::write(&b, "export const b = 2;\n").unwrap();
         let after_edit = ImportGraph::build_with_cache_path(&root, Some(&cache_file));
@@ -2501,7 +793,6 @@ mod tests {
         let original = b"def ops(a, b):\n    x = a + b\n    return x * 2\n";
         std::fs::write(&src_path, original).unwrap();
 
-        // Pre-seed a stale run-active leftover to ensure acquire_run_dir clears and reuses it.
         let stale = root
             .join("target")
             .join("mutation-workers")
@@ -2574,7 +865,6 @@ mod tests {
             assert!(!cwd.join("stale.txt").exists());
             let text = std::str::from_utf8(bytes).unwrap();
             assert_ne!(bytes.as_slice(), original);
-            // Verify one mutant never leaks into the next site when restore_after == false.
             assert!(!(text.contains("a - b") && text.contains("x / 2")));
         }
 
@@ -2661,7 +951,11 @@ mod tests {
         let root = temp_dir("vite_configs_private");
         let pkg = root.join("packages").join("web");
         std::fs::create_dir_all(pkg.join("src")).unwrap();
-        std::fs::write(root.join("vite.config.ts"), "export default { root: import.meta.dirname };\n").unwrap();
+        std::fs::write(
+            root.join("vite.config.ts"),
+            "export default { root: import.meta.dirname };\n",
+        )
+        .unwrap();
         std::fs::write(root.join("vitest.config.mts"), "export default {};\n").unwrap();
         std::fs::write(pkg.join("package.json"), "{\"name\":\"web\"}\n").unwrap();
         std::fs::write(pkg.join("vite.config.ts"), "export default { test: {} };\n").unwrap();
@@ -2762,10 +1056,13 @@ mod tests {
             root: &root,
             source: &src_path,
             file_key: "src/ops.py",
+            language: "python",
             original,
             selected: &sites,
             plan: &plan,
             importers: &importers,
+            tiered_specs: None,
+            full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
             checkpoint: Some(&sink),
@@ -2810,16 +1107,9 @@ mod tests {
 
         let root = temp_dir("vitest_persistent_plan");
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("node_modules").join("vitest")).unwrap();
         let src_path = root.join("src").join("calc.ts");
         let original = b"export function calc(a: number, b: number) { return a + b; }\n";
         std::fs::write(&src_path, original).unwrap();
-        std::fs::write(root.join("package.json"), r#"{"name":"fake-vitest-app","type":"module"}"#).unwrap();
-        std::fs::write(
-            root.join("node_modules").join("vitest").join("package.json"),
-            r#"{"name":"vitest","type":"module","exports":{"./node":"./node.mjs"}}"#,
-        )
-        .unwrap();
 
         let state_file = root.join("init_seen.txt").to_string_lossy().replace('\\', "/");
         let boot_log = root.join("boot_log.txt").to_string_lossy().replace('\\', "/");
@@ -2885,7 +1175,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             state_path = state_file,
             boot_log = boot_log,
         );
-        std::fs::write(root.join("node_modules").join("vitest").join("node.mjs"), fake_vitest).unwrap();
+        write_fake_vitest_pkg(&root, "fake-vitest-app", &fake_vitest);
 
         let plus_pos = original.iter().position(|&b| b == b'+').unwrap();
         let make_site = |id: &str, mutant: &str| Site {
@@ -2902,23 +1192,9 @@ export async function createVitest(_mode, _cli, overrides) {{
             mutation_id: id.into(),
             anchor_line: 1,
         };
-        let cfg = crate::vitest::VitestConfig {
-            test_filters: vec!["src/calc.spec.ts".into()],
-            filter_source: crate::vitest::FilterSource::ImportGraph,
-            related_source: Some("src/calc.ts".into()),
-            launcher: crate::vitest::VitestLauncher::VitePlus,
-            config_file: None,
-            projects: Vec::new(),
-            test_name_pattern: None,
-            environment: None,
-            pool: None,
-            isolate: None,
-            globals: None,
-            dir: None,
-            vitest_root: None,
-            pass_with_no_tests: false,
-            test_timeout_ms: None,
-        };
+        let mut cfg = sample_vitest_config(vec!["src/calc.spec.ts".into()], FilterSource::ImportGraph);
+        cfg.related_source = Some("src/calc.ts".into());
+        cfg.launcher = VitestLauncher::VitePlus;
         let plan = TestPlan::VitestPersistent {
             config: Box::new(cfg),
             fallback: Command::Argv(vec!["vp".into(), "test".into(), "src/calc.spec.ts".into()]),
@@ -2927,16 +1203,18 @@ export async function createVitest(_mode, _cli, overrides) {{
         };
         let importers = HashSet::new();
 
-        // Prebooted slot-0 reuse: clean sites boot Vitest only once (not re-booted by slot 0).
         let clean_sites = vec![make_site("m-pre-kill", "-"), make_site("m-pre-survive", "*")];
         let pre_req = FileExecutionRequest {
             root: &root,
             source: &src_path,
             file_key: "src/calc.ts",
+            language: "typescript",
             original,
             selected: &clean_sites,
             plan: &plan,
             importers: &importers,
+            tiered_specs: None,
+            full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
             checkpoint: None,
@@ -2969,10 +1247,13 @@ export async function createVitest(_mode, _cli, overrides) {{
             root: &root,
             source: &src_path,
             file_key: "src/calc.ts",
+            language: "typescript",
             original,
             selected: &sites,
             plan: &plan,
             importers: &importers,
+            tiered_specs: None,
+            full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
             checkpoint: None,
@@ -2989,13 +1270,21 @@ export async function createVitest(_mode, _cli, overrides) {{
             other => panic!("expected Completed, got {other:?}"),
         }
 
-        // Disabled persistent cwd skips persistent worker boot even when runner allows it.
         struct SubprocessSurvivesRunner;
         impl Runner for SubprocessSurvivesRunner {
-            fn is_verbose(&self) -> bool { false }
-            fn allows_persistent_sessions(&self) -> bool { true }
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn allows_persistent_sessions(&self) -> bool {
+                true
+            }
             fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> CommandResult {
-                CommandResult { code: 0, timed_out: false, seconds: 0.01, output: String::new() }
+                CommandResult {
+                    code: 0,
+                    timed_out: false,
+                    seconds: 0.01,
+                    output: String::new(),
+                }
             }
         }
         let two_crash_sites = vec![
@@ -3007,15 +1296,23 @@ export async function createVitest(_mode, _cli, overrides) {{
             root: &root,
             source: &src_path,
             file_key: "src/calc.ts",
+            language: "typescript",
             original,
             selected: &two_crash_sites,
             plan: &plan,
             importers: &importers,
+            tiered_specs: None,
+            full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
             checkpoint: None,
         };
-        match execute_file_plan(&crash_req, &SubprocessSurvivesRunner, &mut BaselineCache::new(), &mut WorkerContext::new()) {
+        match execute_file_plan(
+            &crash_req,
+            &SubprocessSurvivesRunner,
+            &mut BaselineCache::new(),
+            &mut WorkerContext::new(),
+        ) {
             PlanExecutionOutcome::Completed { outcomes } => {
                 assert_eq!(
                     outcomes.get("m-still-persistent").map(String::as_str),
@@ -3031,36 +1328,46 @@ export async function createVitest(_mode, _cli, overrides) {{
             root: &root,
             source: &src_path,
             file_key: "src/calc.ts",
+            language: "typescript",
             original,
             selected: &disabled_sites,
             plan: &plan,
             importers: &importers,
+            tiered_specs: None,
+            full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
             checkpoint: None,
         };
-        match execute_file_plan(&disabled_req, &SubprocessSurvivesRunner, &mut BaselineCache::new(), &mut pre_ctx) {
+        match execute_file_plan(
+            &disabled_req,
+            &SubprocessSurvivesRunner,
+            &mut BaselineCache::new(),
+            &mut pre_ctx,
+        ) {
             PlanExecutionOutcome::Completed { outcomes } => {
                 assert_eq!(
                     outcomes.get("m-disabled-cwd").map(String::as_str),
                     Some("survived"),
-                    "disabled persistent cwd should use subprocess fallback (code 0 -> survived) instead of persistent Vitest"
+                    "disabled persistent cwd should use subprocess fallback"
                 );
             }
             other => panic!("expected subprocess fallback Completed, got {other:?}"),
         }
 
-        // Second run hits BaselineCache (worker: None) and spawns via ensure_worker + widen.
         let _ = std::fs::remove_file(root.join("init_seen.txt"));
         let cached_sites = vec![make_site("m-survive-2", "*")];
         let req2 = FileExecutionRequest {
             root: &root,
             source: &src_path,
             file_key: "src/calc.ts",
+            language: "typescript",
             original,
             selected: &cached_sites,
             plan: &plan,
             importers: &importers,
+            tiered_specs: None,
+            full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
             checkpoint: None,
@@ -3075,164 +1382,21 @@ export async function createVitest(_mode, _cli, overrides) {{
     }
 
     #[test]
-    fn classify_baseline_outcome_and_mutant_timeout_cover_all_branches() {
-        let cfg = crate::vitest::VitestConfig {
-            test_filters: Vec::new(),
-            filter_source: crate::vitest::FilterSource::Unfiltered,
-            related_source: None,
-            launcher: crate::vitest::VitestLauncher::VitePlus,
-            config_file: None,
-            projects: Vec::new(),
-            test_name_pattern: None,
-            environment: None,
-            pool: None,
-            isolate: None,
-            globals: None,
-            dir: None,
-            vitest_root: None,
-            pass_with_no_tests: false,
-            test_timeout_ms: None,
-        };
-        let fallback = Command::Argv(vec!["vp".into(), "test".into()]);
-        let key = (Vec::new(), ".".to_string());
-        let mut baselines = BaselineCache::new();
-
-        assert!(matches!(
-            classify_baseline_outcome(
-                Ok(VitestRunOutcome::Completed {
-                    passed: true,
-                    seconds: 1.2,
-                    failed_tests: 0,
-                    dirty: false,
-                    output_tail: String::new(),
-                }),
-                key.clone(),
-                cfg.clone(),
-                fallback.clone(),
-                &mut baselines,
-            ),
-            BaselineDisposition::ReadyWithWorker { .. }
-        ));
-        assert!(matches!(
-            classify_baseline_outcome(
-                Ok(VitestRunOutcome::Completed {
-                    passed: false,
-                    seconds: 0.9,
-                    failed_tests: 2,
-                    dirty: false,
-                    output_tail: "boom".into(),
-                }),
-                key.clone(),
-                cfg.clone(),
-                fallback.clone(),
-                &mut baselines,
-            ),
-            BaselineDisposition::CloseAndReturn(BaselineProbe::TestFailed { .. })
-        ));
-        assert!(matches!(
-            classify_baseline_outcome(
-                Ok(VitestRunOutcome::Completed {
-                    passed: false,
-                    seconds: 0.9,
-                    failed_tests: 1,
-                    dirty: false,
-                    output_tail: "one".into(),
-                }),
-                key.clone(),
-                cfg.clone(),
-                fallback.clone(),
-                &mut baselines,
-            ),
-            BaselineDisposition::CloseAndReturn(BaselineProbe::TestFailed { .. })
-        ));
-        assert_eq!(baselines.get(&key).map(|entry| entry.0), Some(false));
-        assert!(matches!(
-            classify_baseline_outcome(
-                Ok(VitestRunOutcome::Completed {
-                    passed: false,
-                    seconds: 0.4,
-                    failed_tests: 0,
-                    dirty: true,
-                    output_tail: String::new(),
-                }),
-                key.clone(),
-                cfg.clone(),
-                fallback.clone(),
-                &mut baselines,
-            ),
-            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, .. })
-        ));
-        assert!(matches!(
-            classify_baseline_outcome(
-                Ok(VitestRunOutcome::Completed {
-                    passed: false,
-                    seconds: 0.4,
-                    failed_tests: 0,
-                    dirty: true,
-                    output_tail: "l1\nl2\nl3\nl4".into(),
-                }),
-                key.clone(),
-                cfg.clone(),
-                fallback.clone(),
-                &mut baselines,
-            ),
-            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess { .. })
-        ));
-        assert!(matches!(
-            classify_baseline_outcome(
-                Ok(VitestRunOutcome::TimedOut { seconds: 10.0 }),
-                key.clone(),
-                cfg.clone(),
-                fallback.clone(),
-                &mut baselines,
-            ),
-            BaselineDisposition::ReturnWithoutClose(BaselineProbe::FallbackToSubprocess { record_cwd_disable: false, .. })
-        ));
-        assert!(matches!(
-            classify_baseline_outcome(
-                Err(crate::vitest::VitestDriverError::BootTimeout { seconds: 5.0 }),
-                key,
-                cfg.clone(),
-                fallback.clone(),
-                &mut baselines,
-            ),
-            BaselineDisposition::CloseAndReturn(BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, .. })
-        ));
-
-        let mut slot = PersistentSlot {
-            driver_path: PathBuf::from("driver.mjs"),
-            worker_root: PathBuf::from("."),
-            work_dir: PathBuf::from("."),
-            config: cfg,
-            fallback: fallback.clone(),
-            unfiltered_fallback: fallback,
-            boot_timeout: 5.0,
-            mutant_timeout: 5.0,
-            verbose: false,
-            worker: None,
-            restarts: 0,
-            fallen_back: false,
-        };
-        let timeout_outcome = slot
-            .handle_mutant_run_result(Ok(VitestRunOutcome::TimedOut { seconds: 3.5 }))
-            .expect("TimedOut returns KILLED/TIMEOUT");
-        assert_eq!(timeout_outcome.status, "killed");
-        assert_eq!(timeout_outcome.label, "TIMEOUT");
-        assert!((timeout_outcome.seconds - 3.5).abs() < f64::EPSILON);
-    }
-
-    #[test]
     fn progress_tracker_read_configs_extra_config_and_baseline_cache_work() {
         let tmp = temp_dir("configs_progress_baseline");
         let root = tmp.join("root");
         let base = tmp.join("run");
         std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();
         std::fs::write(root.join("package-lock.json"), "{}").unwrap();
         std::fs::write(root.join("vitest.config.ts"), "export default {}").unwrap();
         std::fs::write(root.join("vitest.custom.mts"), "export default { custom: true }").unwrap();
+        std::fs::write(root.join("pkg/package.json"), r#"{"name":"sub"}"#).unwrap();
+        std::fs::write(root.join("pkg/vitest.nested.mjs"), "export default {}").unwrap();
         std::fs::write(root.join("src/app.ts"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("src/app.spec.ts"), "import { x } from './app';\n").unwrap();
 
         let cfg_names: Vec<String> = read_configs(&root, "vitest.config.ts")
             .unwrap()
@@ -3240,6 +1404,22 @@ export async function createVitest(_mode, _cli, overrides) {{
             .map(|(n, _)| n)
             .collect();
         assert_eq!(cfg_names, vec!["package.json".to_string()]);
+
+        let extra_rel = resolve_extra_config_rel(&root, &root, "src/app.ts", "vitest.custom.mts");
+        assert_eq!(extra_rel.as_ref().map(|(r, _)| r.as_str()), Some("vitest.custom.mts"));
+        assert!(resolve_extra_config_rel(&root, &root, "vitest.custom.mts", "vitest.custom.mts").is_none());
+        assert!(resolve_extra_config_rel(&root, &root, "src/app.ts", "missing.mjs").is_none());
+
+        let nested = read_nested_configs(
+            &resolve_path(&root),
+            "src/app.ts",
+            &root.join("pkg"),
+            Some("vitest.nested.mjs"),
+        )
+        .unwrap();
+        let nested_names: Vec<&str> = nested.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(nested_names.contains(&"pkg/package.json"));
+        assert!(nested_names.contains(&"pkg/vitest.nested.mjs"));
 
         let importers = HashSet::new();
         let workers = create_workers_with_extras(&WorkerOverlaySpec {
@@ -3260,6 +1440,37 @@ export async function createVitest(_mode, _cli, overrides) {{
             std::fs::read_to_string(&custom_copy).unwrap(),
             "export default { custom: true }"
         );
+
+        // write_overlay_file(..., false) preserves existing non-symlink file; true overwrites it.
+        write_overlay_file(&workers[0], "src/app.ts", b"ignored", &root, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workers[0].join("src/app.ts")).unwrap(),
+            "export const x = 1;"
+        );
+        write_overlay_file(&workers[0], "src/app.ts", b"export const x = 2;", &root, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workers[0].join("src/app.ts")).unwrap(),
+            "export const x = 2;"
+        );
+
+        let mut ctx = WorkerContext::new();
+        let minimal = ctx.overlay_importers_for_specs(
+            &root,
+            "src/app.ts",
+            &root,
+            &["src/app.spec.ts".into()],
+        );
+        assert_eq!(minimal, HashSet::from(["src/app.spec.ts".to_string()]));
+        assert!(ctx.overlay_importers_for_specs(&root, "src/app.py", &root, &[]).is_empty());
+
+        assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
+        assert_eq!(tail_lines("only", 5), "only");
+
+        let to_out = outcome_from_command(2.5, true, 1);
+        assert_eq!(to_out.status, "timeout");
+        assert_eq!(to_out.label, "TIMEOUT");
+        assert_eq!(outcome_from_command(0.4, false, 1).status, "killed");
+        assert_eq!(outcome_from_command(0.4, false, 0).status, "survived");
 
         assert_eq!(
             ProgressTracker::format_start("a.ts", 1, 1, Some(1.2), Some("p")),
@@ -3298,15 +1509,42 @@ export async function createVitest(_mode, _cli, overrides) {{
             mutation_id: id.into(),
             anchor_line: line,
         };
-        assert!(tracker
-            .record_line(&mk_site("m1", 1), SiteRunOutcome { status: "killed".into(), label: "KILLED", seconds: 0.1 })
-            .starts_with("[mutator] [1/3] KILLED"));
-        assert!(tracker
-            .record_line(&mk_site("m2", 2), SiteRunOutcome { status: "killed".into(), label: "TIMEOUT", seconds: 0.2 })
-            .starts_with("[mutator] [2/3] TIMEOUT"));
-        assert!(tracker
-            .record_line(&mk_site("m3", 3), SiteRunOutcome { status: "survived".into(), label: "SURVIVED", seconds: 0.3 })
-            .starts_with("[mutator] [3/3] SURVIVED"));
+        assert!(
+            tracker
+                .record_line(
+                    &mk_site("m1", 1),
+                    SiteRunOutcome {
+                        status: "killed".into(),
+                        label: "KILLED",
+                        seconds: 0.1
+                    }
+                )
+                .starts_with("[mutator] [1/3] KILLED")
+        );
+        assert!(
+            tracker
+                .record_line(
+                    &mk_site("m2", 2),
+                    SiteRunOutcome {
+                        status: "timeout".into(),
+                        label: "TIMEOUT",
+                        seconds: 0.2
+                    }
+                )
+                .starts_with("[mutator] [2/3] TIMEOUT")
+        );
+        assert!(
+            tracker
+                .record_line(
+                    &mk_site("m3", 3),
+                    SiteRunOutcome {
+                        status: "survived".into(),
+                        label: "SURVIVED",
+                        seconds: 0.3
+                    }
+                )
+                .starts_with("[mutator] [3/3] SURVIVED")
+        );
         assert_eq!(tracker.completed.load(Ordering::Relaxed), 3);
         assert_eq!(tracker.killed.load(Ordering::Relaxed), 1);
         assert_eq!(tracker.timeout.load(Ordering::Relaxed), 1);
@@ -3318,12 +1556,14 @@ export async function createVitest(_mode, _cli, overrides) {{
         let mut recorded = HashMap::new();
         tracker.finish(&mut recorded);
         assert_eq!(recorded.get("m1").map(String::as_str), Some("killed"));
-        assert_eq!(recorded.get("m2").map(String::as_str), Some("killed"));
+        assert_eq!(recorded.get("m2").map(String::as_str), Some("timeout"));
         assert_eq!(recorded.get("m3").map(String::as_str), Some("survived"));
 
         struct FailingBaselineRunner(AtomicUsize);
         impl Runner for FailingBaselineRunner {
-            fn is_verbose(&self) -> bool { false }
+            fn is_verbose(&self) -> bool {
+                false
+            }
             fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> CommandResult {
                 self.0.fetch_add(1, Ordering::AcqRel);
                 CommandResult {
@@ -3336,136 +1576,496 @@ export async function createVitest(_mode, _cli, overrides) {{
         }
         let runner = FailingBaselineRunner(AtomicUsize::new(0));
         let cmd = Command::Argv(vec!["pytest".into()]);
-        let key = (crate::runner::command_key(&cmd), root.to_string_lossy().into_owned());
+        let key = (
+            crate::runner::command_key(&cmd),
+            root.to_string_lossy().into_owned(),
+        );
         let mut baselines = BaselineCache::new();
-        let (ok1, _, tail1) = resolve_subprocess_baseline(&mut baselines, key.clone(), &runner, &cmd, &root);
-        let (ok2, _, tail2) = resolve_subprocess_baseline(&mut baselines, key, &runner, &cmd, &root);
+        let (ok1, _, tail1) =
+            resolve_subprocess_baseline(&mut baselines, key.clone(), &runner, &cmd, &root);
+        let (ok2, _, tail2) =
+            resolve_subprocess_baseline(&mut baselines, key, &runner, &cmd, &root);
         assert!(!ok1 && !ok2);
         assert_eq!(tail1, "fail line");
         assert_eq!(tail2, "fail line");
         assert_eq!(runner.0.load(Ordering::Acquire), 1);
 
-        let missing_driver = tmp.join("missing_driver.mjs");
-        let import_cfg = VitestConfig {
-            test_filters: vec!["src/app.spec.ts".into()],
-            filter_source: FilterSource::ImportGraph,
-            related_source: Some("src/app.ts".into()),
-            launcher: crate::vitest::VitestLauncher::VitePlus,
-            config_file: None,
-            projects: Vec::new(),
-            test_name_pattern: None,
-            environment: None,
-            pool: None,
-            isolate: None,
-            globals: None,
-            dir: None,
-            vitest_root: None,
-            pass_with_no_tests: false,
-            test_timeout_ms: None,
-        };
-        let explicit_cfg = VitestConfig {
-            filter_source: FilterSource::Explicit,
-            ..import_cfg.clone()
-        };
-        let fb = Command::Argv(vec!["vp".into(), "test".into()]);
-        assert!(matches!(
-            probe_vitest_baseline(
-                &missing_driver,
-                &root,
-                &root,
-                (vec!["spawn_err".into()], "cwd".into()),
-                &import_cfg,
-                &fb,
-                &fb,
-                5.0,
-                false,
-                &mut BaselineCache::new(),
-            ),
-            BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, .. }
-        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
-        let fail_widen_driver = tmp.join("fail_widen_driver.mjs");
-        std::fs::write(
-            &fail_widen_driver,
-            r#"import readline from 'node:readline';
-const sentinel = process.env.MUTATOR_VITEST_SENTINEL || '';
-const rl = readline.createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  const m = JSON.parse(line);
-  if (m.op === 'init') {
-    process.stdout.write(sentinel + JSON.stringify({ v: 1, id: m.id, ok: true, kind: 'no_specs' }) + '\n');
-  } else if (m.op === 'widen') {
-    process.stdout.write(sentinel + JSON.stringify({ v: 1, id: m.id, ok: false, kind: 'error', error: 'widen boom' }) + '\n');
-  } else if (m.op === 'close') {
-    process.stdout.write(sentinel + JSON.stringify({ v: 1, id: m.id, ok: true, kind: 'closed' }) + '\n');
-    process.exit(0);
-  }
-});
-"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            probe_vitest_baseline(
-                &fail_widen_driver,
-                &root,
-                &root,
-                (vec!["widen_err".into()], "cwd".into()),
-                &import_cfg,
-                &fb,
-                &fb,
-                5.0,
-                false,
-                &mut BaselineCache::new(),
-            ),
-            BaselineProbe::FallbackToSubprocess { record_cwd_disable: true, reason, .. }
-                if reason.contains("widen boom")
-        ));
-        assert!(matches!(
-            probe_vitest_baseline(
-                &fail_widen_driver,
-                &root,
-                &root,
-                (vec!["explicit_no_specs".into()], "cwd".into()),
-                &explicit_cfg,
-                &fb,
-                &fb,
-                5.0,
-                false,
-                &mut BaselineCache::new(),
-            ),
-            BaselineProbe::FallbackToSubprocess { record_cwd_disable: false, .. }
-        ));
-
-        let mut slot = PersistentSlot {
-            driver_path: fail_widen_driver.clone(),
-            worker_root: root.clone(),
-            work_dir: root.clone(),
-            config: import_cfg,
-            fallback: fb.clone(),
-            unfiltered_fallback: fb,
-            boot_timeout: 5.0,
-            mutant_timeout: 5.0,
-            verbose: false,
-            worker: None,
-            restarts: 0,
-            fallen_back: false,
-        };
-        let widen_worker = match VitestWorker::spawn(&fail_widen_driver, &root, &root, &slot.config, 5.0, false).unwrap() {
-            SpawnOutcome::NoSpecs(w) => w,
-            SpawnOutcome::Ready(_) => panic!("expected NoSpecs"),
-        };
-        assert!(slot.widen_after_no_specs(widen_worker).is_err());
-
-        for expect_fallback in [false, false, true] {
-            assert!(slot
-                .handle_mutant_run_result(Err(crate::vitest::VitestDriverError::InitFailed {
-                    reason: "boom".into(),
-                    output_tail: String::new(),
-                }))
-                .is_none());
-            assert_eq!(slot.fallen_back, expect_fallback);
+    #[test]
+    fn timeout_guard_refuses_false_pass_on_slow_baseline() {
+        struct SlowBaselineRunner;
+        impl Runner for SlowBaselineRunner {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn allows_persistent_sessions(&self) -> bool {
+                false
+            }
+            fn run(&self, _command: &Command, _cwd: &Path, _timeout: Option<f64>) -> CommandResult {
+                CommandResult {
+                    code: 0,
+                    timed_out: false,
+                    seconds: 231.6,
+                    output: String::new(),
+                }
+            }
         }
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        let root = temp_dir("timeout_guard");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let src_path = root.join("src/slow.ts");
+        let original = b"export const add = (a: number, b: number) => a + b;\n";
+        std::fs::write(&src_path, original).unwrap();
+        let plus = original.iter().position(|&b| b == b'+').unwrap();
+        let sites = vec![Site {
+            file: "src/slow.ts".into(),
+            namespace: "slow".into(),
+            form_id: "defn/add".into(),
+            name: "add".into(),
+            line: 1,
+            start: plus,
+            end: plus + 1,
+            original: "+".into(),
+            mutant: "-".into(),
+            category: "arithmetic".into(),
+            mutation_id: "m1".into(),
+            anchor_line: 1,
+        }];
+        let plan =
+            TestPlan::subprocess(Command::Argv(vec!["vp".into(), "test".into()]), root.clone());
+        let importers = HashSet::new();
+        let req = FileExecutionRequest {
+            root: &root,
+            source: &src_path,
+            file_key: "src/slow.ts",
+            language: "typescript",
+            original,
+            selected: &sites,
+            plan: &plan,
+            importers: &importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy {
+                factor: 10.0,
+                max_seconds: Some(30.0),
+            },
+            max_workers: Some(1),
+            checkpoint: None,
+        };
+        let mut baselines = BaselineCache::new();
+        let mut ctx = WorkerContext::new();
+        match execute_file_plan(&req, &SlowBaselineRunner, &mut baselines, &mut ctx) {
+            PlanExecutionOutcome::TimeoutCapTooLow { message } => {
+                assert!(message.contains("false PASS"));
+                assert!(message.contains("231.6"));
+            }
+            other => panic!("expected TimeoutCapTooLow, got {other:?}"),
+        }
+
+        let to = outcome_from_command(30.0, true, 124);
+        assert_eq!(to.status, "timeout");
+        assert_eq!(to.label, "TIMEOUT");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tiered_escalation_coverage_routing_adaptive_skip_and_cross_file_reuse_e2e() {
+        let root = temp_dir("e2e_reuse");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file_a = root.join("src/a.ts");
+        let file_b = root.join("src/b.ts");
+        let orig_a = b"export function f(x: number) {\n  if (x > 0) return x + 1\n  return 0\n}\n";
+        let orig_b = b"export function g(x: number) {\n  return x + 1\n}\n";
+        std::fs::write(&file_a, orig_a).unwrap();
+        std::fs::write(&file_b, orig_b).unwrap();
+
+        let boot_log = root.join("boot_log.txt");
+        let fake_vitest = format!(
+            r#"
+            import fs from 'node:fs';
+            import path from 'node:path';
+            const BOOT_LOG = {boot_log};
+            export async function createVitest(mode, cli) {{
+              fs.appendFileSync(BOOT_LOG, 'boot\n');
+              await new Promise((r) => setTimeout(r, 120));
+              const proj = {{
+                config: {{ setupFiles: [] }},
+                createSpecification(moduleId, opts) {{
+                  return {{ moduleId, project: proj, testIds: opts?.testIds || [] }};
+                }},
+                vite: {{ moduleGraph: {{ getModulesByFile: () => null, invalidateModule: () => {{}} }} }},
+              }};
+              return {{
+                config: {{ root: process.cwd(), related: cli.related, changed: false }},
+                projects: [proj],
+                sequencer: null,
+                state: {{ filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() }},
+                watcher: {{ changedTests: new Set(), invalidates: new Set(), handleFileChanged() {{}} }},
+                invalidateFile() {{}},
+                clearSpecificationsCache() {{}},
+                async getRelevantTestSpecifications(filters) {{
+                  return (filters || []).map((f) => ({{ moduleId: path.posix.join(process.cwd().replace(/\\/g, '/'), f), project: proj }}));
+                }},
+                async runTestSpecifications(specList) {{
+                  const aText = fs.readFileSync(path.join(process.cwd(), 'src/a.ts'), 'utf8');
+                  const bText = fs.readFileSync(path.join(process.cwd(), 'src/b.ts'), 'utf8');
+                  const names = specList.map((s) => path.basename(s.moduleId));
+                  if (names.includes('b.spec.ts') && (aText.includes('x >= 0') || aText.includes('x - 1'))) {{
+                    throw new Error('stale file A mutation leaked into file B!');
+                  }}
+                  const isProbe = aText.includes('__MUTATOR_HIT__') || bText.includes('__MUTATOR_HIT__');
+                  const failed = !isProbe && (
+                    (names.includes('a.spec.ts') && aText.includes('x >= 0')) ||
+                    (names.includes('other.spec.ts') && aText.includes('x - 1')) ||
+                    (names.includes('b.spec.ts') && bText.includes('x - 1'))
+                  );
+                  return {{
+                    testModules: specList.map((s) => ({{
+                      moduleId: s.moduleId,
+                      ok: () => !failed,
+                      errors: () => [],
+                      diagnostic: () => ({{ duration: 10, collectDuration: 2, setupDuration: 2 }}),
+                      children: {{
+                        allTests: () => [{{
+                          id: path.basename(s.moduleId) + '_0',
+                          fullName: path.basename(s.moduleId) + ' > t0',
+                          options: {{ concurrent: false }},
+                          diagnostic: () => ({{ duration: 5 }}),
+                          meta: () => ({{ __mutHits: [0], __mutModuleHits: [] }}),
+                          result: () => ({{ state: failed ? 'failed' : 'passed' }}),
+                        }}],
+                      }},
+                    }})),
+                    unhandledErrors: [],
+                  }};
+                }},
+                async close() {{}},
+              }};
+            }}
+            "#,
+            boot_log = serde_json::to_string(&boot_log.to_string_lossy().replace('\\', "/")).unwrap(),
+        );
+        write_fake_vitest_pkg(&root, "e2e-reuse", &fake_vitest);
+
+        struct PersistentAllowedRunner;
+        impl Runner for PersistentAllowedRunner {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn allows_persistent_sessions(&self) -> bool {
+                true
+            }
+            fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> CommandResult {
+                panic!("subprocess fallback must not be invoked")
+            }
+        }
+
+        let gt = orig_a.iter().position(|&b| b == b'>').unwrap();
+        let plus_a = orig_a.iter().position(|&b| b == b'+').unwrap();
+        let sites_a = vec![
+            Site {
+                file: "src/a.ts".into(),
+                namespace: "a".into(),
+                form_id: "defn/f".into(),
+                name: "f".into(),
+                line: 2,
+                start: gt,
+                end: gt + 1,
+                original: ">".into(),
+                mutant: ">=".into(),
+                category: "comparison".into(),
+                mutation_id: "a1".into(),
+                anchor_line: 2,
+            },
+            Site {
+                file: "src/a.ts".into(),
+                namespace: "a".into(),
+                form_id: "defn/f".into(),
+                name: "f".into(),
+                line: 2,
+                start: plus_a,
+                end: plus_a + 1,
+                original: "+".into(),
+                mutant: "-".into(),
+                category: "arithmetic".into(),
+                mutation_id: "a2".into(),
+                anchor_line: 2,
+            },
+        ];
+        let plus_b = orig_b.iter().position(|&b| b == b'+').unwrap();
+        let sites_b = vec![Site {
+            file: "src/b.ts".into(),
+            namespace: "b".into(),
+            form_id: "defn/g".into(),
+            name: "g".into(),
+            line: 2,
+            start: plus_b,
+            end: plus_b + 1,
+            original: "+".into(),
+            mutant: "-".into(),
+            category: "arithmetic".into(),
+            mutation_id: "b1".into(),
+            anchor_line: 2,
+        }];
+
+        let make_plan = |filters: Vec<String>| TestPlan::VitestPersistent {
+            config: Box::new(sample_vitest_config(filters, FilterSource::ImportGraph)),
+            fallback: Command::Argv(vec!["vitest".into()]),
+            unfiltered_fallback: Command::Argv(vec!["vitest".into()]),
+            cwd: root.clone(),
+        };
+        let plan_a = make_plan(vec!["a.spec.ts".into(), "other.spec.ts".into()]);
+        let plan_b = make_plan(vec!["b.spec.ts".into()]);
+        let importers = HashSet::new();
+        let mut baselines = BaselineCache::new();
+        {
+            let mut ctx = WorkerContext::new();
+            ctx.set_batch_files(&root, &[file_a.clone(), file_b.clone()]);
+            let req_a = FileExecutionRequest {
+                root: &root,
+                source: &file_a,
+                file_key: "src/a.ts",
+                language: "typescript",
+                original: orig_a,
+                selected: &sites_a,
+                plan: &plan_a,
+                importers: &importers,
+                tiered_specs: Some(TieredSpecs {
+                    tier0_colocated: vec!["a.spec.ts".into()],
+                    tier1_direct: vec!["other.spec.ts".into()],
+                    tier2_depth2: vec![],
+                    tier3_deep: vec![],
+                }),
+                full_graph: false,
+                timeout_policy: TimeoutPolicy::default(),
+                max_workers: Some(2),
+                checkpoint: None,
+            };
+            match execute_file_plan(&req_a, &PersistentAllowedRunner, &mut baselines, &mut ctx) {
+                PlanExecutionOutcome::Completed { outcomes } => {
+                    assert_eq!(outcomes.get("a1").map(String::as_str), Some("killed"));
+                    assert_eq!(outcomes.get("a2").map(String::as_str), Some("killed"));
+                }
+                other => panic!("file A failed: {other:?}"),
+            }
+
+            let req_b = FileExecutionRequest {
+                root: &root,
+                source: &file_b,
+                file_key: "src/b.ts",
+                language: "typescript",
+                original: orig_b,
+                selected: &sites_b,
+                plan: &plan_b,
+                importers: &importers,
+                tiered_specs: Some(TieredSpecs {
+                    tier0_colocated: vec!["b.spec.ts".into()],
+                    tier1_direct: vec![],
+                    tier2_depth2: vec![],
+                    tier3_deep: vec![],
+                }),
+                full_graph: false,
+                timeout_policy: TimeoutPolicy::default(),
+                max_workers: Some(2),
+                checkpoint: None,
+            };
+            match execute_file_plan(&req_b, &PersistentAllowedRunner, &mut baselines, &mut ctx) {
+                PlanExecutionOutcome::Completed { outcomes } => {
+                    assert_eq!(outcomes.get("b1").map(String::as_str), Some("killed"));
+                }
+                other => panic!("file B failed: {other:?}"),
+            }
+        }
+
+        let boots = std::fs::read_to_string(&boot_log).unwrap();
+        assert_eq!(
+            boots.lines().count(),
+            1,
+            "expected 1 Vitest boot across 2 files + tier escalation:\n{boots}"
+        );
+        assert!(!root.join("target").join("mutation-workers").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_batch_baseline_probe_runs_baseline_once_across_explicit_multi_file_batch() {
+        let root = temp_dir("shared_batch_probe");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file_a = root.join("src/a.ts");
+        let file_b = root.join("src/b.ts");
+        let orig_a = b"export function f(x: number) {\n  return x > 0\n}\n";
+        let orig_b = b"export function g(x: number) {\n  return x + 1\n}\n";
+        std::fs::write(&file_a, orig_a).unwrap();
+        std::fs::write(&file_b, orig_b).unwrap();
+
+        let baseline_log = root.join("baseline_log.txt");
+        let fake_vitest = format!(
+            r#"
+            import fs from 'node:fs';
+            import path from 'node:path';
+            const BASELINE_LOG = {baseline_log};
+            export async function createVitest(mode, cli) {{
+              const proj = {{
+                config: {{ setupFiles: [] }},
+                createSpecification(moduleId, opts) {{
+                  return {{ moduleId, project: proj, testIds: opts?.testIds || [] }};
+                }},
+                vite: {{ moduleGraph: {{ getModulesByFile: () => null, invalidateModule: () => {{}} }} }},
+              }};
+              return {{
+                config: {{ root: process.cwd(), related: cli.related, changed: false }},
+                projects: [proj],
+                sequencer: null,
+                state: {{ filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() }},
+                watcher: {{ changedTests: new Set(), invalidates: new Set(), handleFileChanged() {{}} }},
+                invalidateFile() {{}},
+                clearSpecificationsCache() {{}},
+                async getRelevantTestSpecifications(filters) {{
+                  return (filters || []).map((f) => ({{ moduleId: path.posix.join(process.cwd().replace(/\\/g, '/'), f), project: proj }}));
+                }},
+                async runTestSpecifications(specList) {{
+                  const aText = fs.readFileSync(path.join(process.cwd(), 'src/a.ts'), 'utf8');
+                  const bText = fs.readFileSync(path.join(process.cwd(), 'src/b.ts'), 'utf8');
+                  const isProbe = aText.includes('__MUTATOR_HIT__') || bText.includes('__MUTATOR_HIT__');
+                  if (isProbe) {{
+                    fs.appendFileSync(BASELINE_LOG, 'probe\n');
+                  }}
+                  const failed = !isProbe && (aText.includes('x >= 0') || bText.includes('x - 1'));
+                  return {{
+                    testModules: specList.map((s) => ({{
+                      moduleId: s.moduleId,
+                      ok: () => !failed,
+                      errors: () => [],
+                      diagnostic: () => ({{ duration: 10, collectDuration: 2, setupDuration: 2 }}),
+                      children: {{
+                        allTests: () => [{{
+                          id: 't0',
+                          fullName: 'all > t0',
+                          options: {{ concurrent: false }},
+                          diagnostic: () => ({{ duration: 5 }}),
+                          meta: () => ({{ __mutHits: [0, 1], __mutModuleHits: [] }}),
+                          result: () => ({{ state: failed ? 'failed' : 'passed' }}),
+                        }}],
+                      }},
+                    }})),
+                    unhandledErrors: [],
+                  }};
+                }},
+                async close() {{}},
+              }};
+            }}
+            "#,
+            baseline_log = serde_json::to_string(&baseline_log.to_string_lossy().replace('\\', "/")).unwrap(),
+        );
+        write_fake_vitest_pkg(&root, "batch-probe", &fake_vitest);
+
+        struct NoSubprocess;
+        impl Runner for NoSubprocess {
+            fn is_verbose(&self) -> bool {
+                false
+            }
+            fn allows_persistent_sessions(&self) -> bool {
+                true
+            }
+            fn run(&self, _: &Command, _: &Path, _: Option<f64>) -> CommandResult {
+                panic!("subprocess must not run")
+            }
+        }
+
+        let gt = orig_a.iter().position(|&b| b == b'>').unwrap();
+        let plus = orig_b.iter().position(|&b| b == b'+').unwrap();
+        let sites_a = vec![Site {
+            file: "src/a.ts".into(),
+            namespace: "a".into(),
+            form_id: "defn/f".into(),
+            name: "f".into(),
+            line: 2,
+            start: gt,
+            end: gt + 1,
+            original: ">".into(),
+            mutant: ">=".into(),
+            category: "comparison".into(),
+            mutation_id: "a1".into(),
+            anchor_line: 2,
+        }];
+        let sites_b = vec![Site {
+            file: "src/b.ts".into(),
+            namespace: "b".into(),
+            form_id: "defn/g".into(),
+            name: "g".into(),
+            line: 2,
+            start: plus,
+            end: plus + 1,
+            original: "+".into(),
+            mutant: "-".into(),
+            category: "arithmetic".into(),
+            mutation_id: "b1".into(),
+            anchor_line: 2,
+        }];
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(sample_vitest_config(
+                vec!["all.spec.ts".into()],
+                FilterSource::Explicit,
+            )),
+            fallback: Command::Argv(vec!["vitest".into()]),
+            unfiltered_fallback: Command::Argv(vec!["vitest".into()]),
+            cwd: root.clone(),
+        };
+        let importers = HashSet::new();
+        let mut baselines = BaselineCache::new();
+        {
+            let mut ctx = WorkerContext::new();
+            ctx.set_batch_files(&root, &[file_a.clone(), file_b.clone()]);
+            ctx.set_batch_probe_targets(vec![
+                BatchProbeTarget {
+                    rel: "src/a.ts".into(),
+                    original: orig_a.to_vec(),
+                    language: "typescript",
+                    selected: sites_a.clone(),
+                },
+                BatchProbeTarget {
+                    rel: "src/b.ts".into(),
+                    original: orig_b.to_vec(),
+                    language: "typescript",
+                    selected: sites_b.clone(),
+                },
+            ]);
+            for (src, key, orig, sites) in [
+                (&file_a, "src/a.ts", orig_a.as_slice(), sites_a.as_slice()),
+                (&file_b, "src/b.ts", orig_b.as_slice(), sites_b.as_slice()),
+            ] {
+                let req = FileExecutionRequest {
+                    root: &root,
+                    source: src,
+                    file_key: key,
+                    language: "typescript",
+                    original: orig,
+                    selected: sites,
+                    plan: &plan,
+                    importers: &importers,
+                    tiered_specs: None,
+                    full_graph: false,
+                    timeout_policy: TimeoutPolicy::default(),
+                    max_workers: Some(1),
+                    checkpoint: None,
+                };
+                match execute_file_plan(&req, &NoSubprocess, &mut baselines, &mut ctx) {
+                    PlanExecutionOutcome::Completed { outcomes } => {
+                        assert_eq!(outcomes.values().next().map(String::as_str), Some("killed"));
+                    }
+                    other => panic!("batch file {key} failed: {other:?}"),
+                }
+            }
+        }
+        let probes = std::fs::read_to_string(&baseline_log).unwrap();
+        assert_eq!(
+            probes.lines().count(),
+            1,
+            "shared batch baseline probe must run ONLY once across both files"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
