@@ -43,7 +43,9 @@ pub(crate) const CONFIG_FILES: &[&str] = &[
 ];
 
 const DRIVER_SCRIPT: &str = include_str!("vitest_driver.mjs");
+const SCHEMATA_DRIVER_SCRIPT: &str = include_str!("vitest_schemata.mjs");
 const DRIVER_FILENAME: &str = ".mutator-vitest-driver.mjs";
+const SCHEMATA_DRIVER_FILENAME: &str = "vitest_schemata.mjs";
 const PROBE_SETUP_FILENAME: &str = ".mutator-probe-setup.mjs";
 const NON_VITEST_RUNNERS: &[&str] = &[
     "jest",
@@ -894,20 +896,50 @@ fn parse_vitest_args(args: &[String], launcher: VitestLauncher) -> Option<Vitest
     Some(cfg)
 }
 
+/// True when `--test-command` is a supported Vitest command with explicit test file filters.
+pub(crate) fn override_has_explicit_vitest_filters(raw: &str) -> bool {
+    let Some(tokens) = tokenize_simple_shell(raw) else {
+        return false;
+    };
+    let Some((launcher, rest)) = match_launcher(&tokens) else {
+        return false;
+    };
+    parse_vitest_args(rest, launcher).is_some_and(|cfg| !cfg.test_filters.is_empty())
+}
+
 pub(crate) enum RunScript {
     Driver,
     ProbeSetup,
 }
 
-/// Write an embedded Vitest helper script (`vitest_driver.mjs` or hit-probe setupFile) into `run_dir`.
+/// Write an embedded Vitest helper script (`vitest_driver.mjs` + `vitest_schemata.mjs`,
+/// or hit-probe setupFile) into `run_dir`.
 pub(crate) fn write_run_script(run_dir: &Path, kind: RunScript) -> std::io::Result<PathBuf> {
-    let (filename, contents) = match kind {
-        RunScript::Driver => (DRIVER_FILENAME, DRIVER_SCRIPT),
-        RunScript::ProbeSetup => (PROBE_SETUP_FILENAME, crate::probe::PROBE_SETUP_SCRIPT),
-    };
-    let path = run_dir.join(filename);
-    std::fs::write(&path, contents)?;
-    Ok(path)
+    match kind {
+        RunScript::Driver => {
+            std::fs::write(run_dir.join(SCHEMATA_DRIVER_FILENAME), SCHEMATA_DRIVER_SCRIPT)?;
+            let path = run_dir.join(DRIVER_FILENAME);
+            std::fs::write(&path, DRIVER_SCRIPT)?;
+            Ok(path)
+        }
+        RunScript::ProbeSetup => {
+            let path = run_dir.join(PROBE_SETUP_FILENAME);
+            std::fs::write(&path, crate::probe::PROBE_SETUP_SCRIPT)?;
+            Ok(path)
+        }
+    }
+}
+
+/// Lazily write `.mutator-probe-setup.mjs` once into `dir`, caching its path in `slot`.
+pub(crate) fn ensure_probe_setup_in(dir: &Path, slot: &mut Option<PathBuf>) -> std::io::Result<PathBuf> {
+    if let Some(p) = slot
+        && p.is_file()
+    {
+        return Ok(p.clone());
+    }
+    let p = write_run_script(dir, RunScript::ProbeSetup)?;
+    *slot = Some(p.clone());
+    Ok(p)
 }
 
 static RESOLVED_NODE_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, PathBuf>>> =
@@ -1038,6 +1070,27 @@ struct DriverCliOptions<'a> {
     pass_with_no_tests: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SchemataFileSpec {
+    pub target_file_rel: String,
+    pub target_file_abs: String,
+    pub schemata_source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SchemataInit {
+    pub shared_vite_server: bool,
+    pub prune_projects: bool,
+    pub fs_module_cache: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fs_module_cache_path: Option<String>,
+    pub files: Vec<SchemataFileSpec>,
+    pub isolate: bool,
+    pub persistent_pool: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InitRequest<'a> {
@@ -1050,6 +1103,22 @@ struct InitRequest<'a> {
     related_source: Option<&'a str>,
     prune_projects: bool,
     cli_options: DriverCliOptions<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schemata: Option<&'a SchemataInit>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSchemataFilesRequest<'a> {
+    v: u32,
+    id: u64,
+    op: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<&'a [SchemataFileSpec]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filters: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    related_source: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1096,6 +1165,16 @@ struct RunRequest<'a> {
     sort_shortest_first: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     route_specs: Option<&'a [RouteSpec]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_mutant_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_file_rel: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_file_abs: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    probing: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1173,8 +1252,10 @@ pub(crate) struct WorkerSpawnSpec<'a> {
     pub boot_timeout: f64,
     pub verbose: bool,
     pub prune_projects: bool,
+    pub schemata: Option<&'a SchemataInit>,
 }
 
+#[derive(Default)]
 struct RunOnceArgs<'a> {
     mutated_file_rel: Option<&'a str>,
     mutated_file_abs: Option<&'a Path>,
@@ -1184,6 +1265,11 @@ struct RunOnceArgs<'a> {
     collect_diagnostics: bool,
     sort_shortest_first: bool,
     route_specs: Option<&'a [RouteSpec]>,
+    active_mutant_id: Option<usize>,
+    fallback_source: Option<&'a str>,
+    fallback_file_rel: Option<&'a str>,
+    fallback_file_abs: Option<&'a str>,
+    probing: bool,
 }
 
 impl VitestWorker {
@@ -1204,6 +1290,7 @@ impl VitestWorker {
             boot_timeout,
             verbose,
             prune_projects: true,
+            schemata: None,
         })
     }
 
@@ -1218,6 +1305,7 @@ impl VitestWorker {
             spec.config,
             spec.boot_timeout,
             spec.prune_projects,
+            spec.schemata,
         )
     }
 
@@ -1280,6 +1368,7 @@ impl VitestWorker {
         config: &VitestConfig,
         boot_timeout: f64,
         prune_projects: bool,
+        schemata: Option<&SchemataInit>,
     ) -> Result<SpawnOutcome, VitestDriverError> {
         let id = self.alloc_id();
         let req = InitRequest {
@@ -1304,6 +1393,7 @@ impl VitestWorker {
                 test_timeout: config.test_timeout_ms,
                 pass_with_no_tests: config.pass_with_no_tests,
             },
+            schemata,
         };
         if let Err(err) = self.write_json_line(&req) {
             self.kill_and_reap();
@@ -1394,14 +1484,51 @@ impl VitestWorker {
         self.interpret_retarget_reply(reply, timeout)
     }
 
-    pub(crate) fn widen_to_unfiltered(&mut self, timeout: f64) -> Result<(), VitestDriverError> {
+    /// Retarget an already-booted Schemata worker to new transformed file(s) and/or spec filters
+    /// without restarting Node/Vite. Passing `files: None` only updates filters (zero invalidation).
+    pub(crate) fn set_schemata_files(
+        &mut self,
+        files: Option<&[SchemataFileSpec]>,
+        filters: Option<&[String]>,
+        related_source: Option<&str>,
+        timeout: f64,
+    ) -> Result<RetargetOutcome, VitestDriverError> {
+        if !self.alive {
+            return Err(VitestDriverError::ProcessExitedEarly {
+                code: None,
+                output_tail: self.tail.snapshot_tail(4096),
+            });
+        }
         let id = self.alloc_id();
-        let req = SimpleOpRequest { v: 1, id, op: "widen" };
+        let req = SetSchemataFilesRequest {
+            v: 1,
+            id,
+            op: "set_schemata_files",
+            files,
+            filters,
+            related_source,
+        };
+        if let Err(err) = self.write_json_line(&req) {
+            self.kill_and_reap();
+            return Err(err);
+        }
+        let reply = self.recv_reply(id, Some(timeout));
+        self.interpret_retarget_reply(reply, timeout)
+    }
+
+    fn send_simple_ready_op(
+        &mut self,
+        op: &'static str,
+        fallback_reason: &'static str,
+        timeout: f64,
+    ) -> Result<(), VitestDriverError> {
+        let id = self.alloc_id();
+        let req = SimpleOpRequest { v: 1, id, op };
         self.write_json_line(&req)?;
         match self.recv_reply(id, Some(timeout))? {
             Some(reply) if reply.ok && reply.kind == "ready" => Ok(()),
             Some(reply) => Err(VitestDriverError::InitFailed {
-                reason: non_empty_or(reply.error, || "widening matched no specs".into()),
+                reason: non_empty_or(reply.error, || fallback_reason.into()),
                 output_tail: self.tail.snapshot_tail(4096),
             }),
             None => {
@@ -1411,20 +1538,23 @@ impl VitestWorker {
         }
     }
 
+    /// Re-initialize an active Schemata worker in `isolate: true` mode inside the same Node process.
+    pub(crate) fn switch_isolate(&mut self, timeout: f64) -> Result<(), VitestDriverError> {
+        self.send_simple_ready_op("switch_isolate", "switch_isolate failed", timeout)
+    }
+
+    pub(crate) fn widen_to_unfiltered(&mut self, timeout: f64) -> Result<(), VitestDriverError> {
+        self.send_simple_ready_op("widen", "widening matched no specs", timeout)
+    }
+
     #[cfg(test)]
     pub(crate) fn run_baseline(
         &mut self,
         timeout: Option<f64>,
     ) -> Result<VitestRunOutcome, VitestDriverError> {
         self.run_once(RunOnceArgs {
-            mutated_file_rel: None,
-            mutated_file_abs: None,
-            extra_mutated_files: &[],
             timeout,
-            probe_setup_file: None,
-            collect_diagnostics: false,
-            sort_shortest_first: false,
-            route_specs: None,
+            ..RunOnceArgs::default()
         })
     }
 
@@ -1444,7 +1574,46 @@ impl VitestWorker {
             probe_setup_file,
             collect_diagnostics: true,
             sort_shortest_first: true,
-            route_specs: None,
+            ..RunOnceArgs::default()
+        })
+    }
+
+    pub(crate) fn run_schemata_baseline_probed(
+        &mut self,
+        timeout: Option<f64>,
+        probe_setup_file: Option<&Path>,
+        route_specs: Option<&[RouteSpec]>,
+    ) -> Result<VitestRunOutcome, VitestDriverError> {
+        let probing = probe_setup_file.is_some();
+        self.run_once(RunOnceArgs {
+            timeout,
+            probe_setup_file,
+            collect_diagnostics: probing,
+            sort_shortest_first: probing,
+            route_specs,
+            active_mutant_id: Some(0),
+            probing,
+            ..RunOnceArgs::default()
+        })
+    }
+
+    pub(crate) fn run_schemata_mutant_routed(
+        &mut self,
+        active_mutant_id: usize,
+        fallback_file_rel: Option<&str>,
+        fallback_file_abs: Option<&str>,
+        fallback_source: Option<&str>,
+        timeout: f64,
+        route_specs: Option<&[RouteSpec]>,
+    ) -> Result<VitestRunOutcome, VitestDriverError> {
+        self.run_once(RunOnceArgs {
+            timeout: Some(timeout),
+            route_specs,
+            active_mutant_id: Some(active_mutant_id),
+            fallback_source,
+            fallback_file_rel,
+            fallback_file_abs,
+            ..RunOnceArgs::default()
         })
     }
 
@@ -1468,12 +1637,9 @@ impl VitestWorker {
         self.run_once(RunOnceArgs {
             mutated_file_rel: Some(mutated_file_rel),
             mutated_file_abs: Some(mutated_file_abs),
-            extra_mutated_files: &[],
             timeout: Some(timeout),
-            probe_setup_file: None,
-            collect_diagnostics: false,
-            sort_shortest_first: false,
             route_specs,
+            ..RunOnceArgs::default()
         })
     }
 
@@ -1506,6 +1672,11 @@ impl VitestWorker {
             collect_diagnostics: args.collect_diagnostics,
             sort_shortest_first: args.sort_shortest_first,
             route_specs: args.route_specs,
+            active_mutant_id: args.active_mutant_id,
+            fallback_source: args.fallback_source,
+            fallback_file_rel: args.fallback_file_rel,
+            fallback_file_abs: args.fallback_file_abs,
+            probing: args.probing,
         };
         if let Err(err) = self.write_json_line(&req) {
             self.kill_and_reap();

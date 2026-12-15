@@ -5,6 +5,20 @@ import { performance } from 'node:perf_hooks';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import {
+  STATE_GUARD_SETUP_SOURCE,
+  VIRTUAL_STATE_GUARD_BASENAME,
+  applySchemataPostInit,
+  createPersistentThreadsPool,
+  createSchemataPlugins,
+  createSchemataState,
+  matchesAnyGlob,
+  prepareSchemataRun,
+  pruneInlineProjects,
+  replaceSchemataFiles,
+  toPosix,
+} from './vitest_schemata.mjs';
+
 const SENTINEL = process.env.MUTATOR_VITEST_SENTINEL || '__MUTATOR_VITEST_IPC__ ';
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 
@@ -13,6 +27,10 @@ const defaultExit = (code) => process.exit(code);
 let ipcWrite = rawStdoutWrite;
 let exitFn = defaultExit;
 let vitest = null;
+let vitestMod = null;
+let lastInitMsg = null;
+let schemataState = null;
+let persistentPoolCtrl = null;
 let specs = [];
 let workerCwd = process.cwd();
 let prunedProjects = false;
@@ -41,6 +59,10 @@ function setExitHandler(fn = defaultExit) {
 
 function resetDriverState() {
   vitest = null;
+  vitestMod = null;
+  lastInitMsg = null;
+  schemataState = null;
+  persistentPoolCtrl = null;
   specs = [];
   workerCwd = process.cwd();
   prunedProjects = false;
@@ -51,10 +73,6 @@ function resetDriverState() {
 
 function send(payload) {
   ipcWrite(`\n${SENTINEL}${JSON.stringify(payload)}\n`);
-}
-
-function toPosix(value) {
-  return String(value).replace(/\\/g, '/');
 }
 
 function normalizePathKey(value) {
@@ -135,8 +153,24 @@ function applyOptionalCliFlags(cli, opts, msg) {
   if (shouldAttachRelated(msg)) cli.related = [msg.relatedSource];
 }
 
-function buildCliOptions(msg) {
+function applySchemataCliOptions(cli, schemata, customPoolRunner) {
+  if (schemata) {
+    cli.sharedViteServer = schemata.sharedViteServer !== false;
+    cli.fsModuleCache = schemata.fsModuleCache !== false;
+    if (cli.fsModuleCache && schemata.fsModuleCachePath) {
+      cli.fsModuleCachePath = schemata.fsModuleCachePath;
+    }
+    if (typeof schemata.isolate === 'boolean') cli.isolate = schemata.isolate;
+  } else {
+    cli.fsModuleCache = false;
+    cli.experimental = { fsModuleCache: false };
+  }
+  if (customPoolRunner) cli.pool = customPoolRunner;
+}
+
+function buildCliOptions(msg, customPoolRunner = null) {
   const opts = msg.cliOptions || {};
+  const schemata = msg.schemata || null;
   const cli = {
     watch: false,
     run: true,
@@ -149,74 +183,32 @@ function buildCliOptions(msg) {
     coverage: { enabled: false },
     reporters: [{ onInit() {} }],
     sequence: { sequencer: PreserveOrderSequencer },
-    fsModuleCache: false,
-    experimental: { fsModuleCache: false },
   };
   assignMappedKeys(cli, opts, ['config', 'testNamePattern', 'dir', 'root', 'environment', 'pool'], Boolean);
   assignMappedKeys(cli, opts, ['isolate', 'globals'], (v) => typeof v === 'boolean');
+  applySchemataCliOptions(cli, schemata, customPoolRunner);
   applyOptionalCliFlags(cli, opts, msg);
   return cli;
 }
 
-function appendBraceToken(norm, i) {
-  const close = norm.indexOf('}', i + 1);
-  if (close <= i) return ['\\{', i];
-  const alts = norm
-    .slice(i + 1, close)
-    .split(',')
-    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return [`(?:${alts.join('|')})`, close];
+function hasProjectIncludeArray(project) {
+  return Boolean(project && typeof project === 'object' && Array.isArray(project.test?.include));
 }
 
-function appendGlobToken(norm, i) {
-  const ch = norm[i];
-  if (ch === '*' && norm[i + 1] === '*') {
-    return norm[i + 2] === '/' ? ['(?:.*/)?', i + 2] : ['.*', i + 1];
-  }
-  if (ch === '*') return ['[^/]*', i];
-  if (ch === '?') return ['[^/]', i];
-  if (ch === '{') return appendBraceToken(norm, i);
-  return [/[.+^$()|[\]\\]/.test(ch) ? `\\${ch}` : ch, i];
-}
-
-function globToRegExp(pattern) {
-  const norm = toPosix(pattern).replace(/^\.\//, '');
-  let out = '^';
-  for (let i = 0; i < norm.length; i += 1) {
-    const [piece, nextIdx] = appendGlobToken(norm, i);
-    out += piece;
-    i = nextIdx;
-  }
-  return new RegExp(`${out}$`, process.platform === 'win32' ? 'i' : '');
-}
-
-function isConcreteFilterPath(filter) {
-  return typeof filter === 'string' && filter.length > 0 && (filter.includes('/') || /\.[cm]?[jt]sx?$/.test(filter));
-}
-
-function matchesAnyGlob(relPosix, globs) {
-  return Array.isArray(globs) && globs.some((g) => typeof g === 'string' && globToRegExp(g).test(relPosix));
-}
-
-function projectMatchesFilters(project, filterPaths) {
-  const inc = project.test?.include;
-  const exc = project.test?.exclude;
-  return filterPaths.some((f) => matchesAnyGlob(f, inc) && !matchesAnyGlob(f, exc));
-}
-
-function hasPrunableProjects(projects, filters) {
-  if (!Array.isArray(projects) || projects.length <= 1) return false;
-  if (!Array.isArray(filters) || filters.length === 0 || !filters.every(isConcreteFilterPath)) return false;
-  return projects.every((p) => p && typeof p === 'object' && Array.isArray(p.test?.include));
+function getInlineProjectsWithInclude(userConfig) {
+  const testCfg = userConfig && userConfig.test;
+  const projects = testCfg && testCfg.projects;
+  if (!Array.isArray(projects) || projects.length <= 1) return null;
+  return projects.every(hasProjectIncludeArray) ? projects : null;
 }
 
 function pruneInlineProjectsConfig(userConfig, filters) {
-  const projects = userConfig?.test?.projects;
-  if (!hasPrunableProjects(projects, filters)) return false;
-  const normFilters = filters.map((f) => toPosix(f).replace(/^\.\//, ''));
-  const kept = projects.filter((p) => projectMatchesFilters(p, normFilters));
-  if (kept.length === 0 || kept.length >= projects.length) return false;
-  userConfig.test.projects = kept;
+  const projects = getInlineProjectsWithInclude(userConfig);
+  if (!projects) return false;
+  const rootDir = userConfig.root || workerCwd;
+  const pruned = pruneInlineProjects(projects, filters, rootDir);
+  if (pruned.prunedCount === 0 || pruned.prunedCount >= pruned.originalCount) return false;
+  userConfig.test.projects = pruned.projects;
   return true;
 }
 
@@ -513,14 +505,20 @@ function resolveRoutedSpecs(baseSpecs, routeSpecs, cwd) {
   return resolved.length > 0 ? resolved : null;
 }
 
-function prependProjectSetupFile(project, normalized, snapshots) {
-  if (!project || !project.config) return;
-  const raw = project.config.setupFiles;
+function prependSetupTarget(cfg, normalized, snapshots) {
+  if (!cfg) return;
+  const raw = cfg.setupFiles;
   const prev = Array.isArray(raw) ? [...raw] : (raw ? [raw] : []);
-  snapshots.push([project.config, prev]);
+  snapshots.push([cfg, prev]);
   if (!prev.some((f) => normalizePathKey(f) === normalizePathKey(normalized))) {
-    project.config.setupFiles = [normalized, ...prev];
+    cfg.setupFiles = [normalized, ...prev];
   }
+}
+
+function prependProjectSetupFile(project, normalized, snapshots) {
+  if (!project) return;
+  prependSetupTarget(project.config, normalized, snapshots);
+  prependSetupTarget(project.serializedConfig, normalized, snapshots);
 }
 
 function attachProbeSetupFile(vitestInstance, probeSetupFile) {
@@ -552,15 +550,25 @@ function promoteFailingSpec(specList, testModules) {
   }
 }
 
+async function closeActiveVitest() {
+  if (persistentPoolCtrl) {
+    await persistentPoolCtrl.shutdown().catch(() => {});
+    persistentPoolCtrl = null;
+  }
+  if (vitest) {
+    const v = vitest;
+    vitest = null;
+    await Promise.race([
+      v.close().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 800)),
+    ]);
+  }
+}
+
 async function shutdown(code) {
   if (closing) return;
   closing = true;
-  if (vitest) {
-    await Promise.race([
-      vitest.close().catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 500)),
-    ]);
-  }
+  await closeActiveVitest();
   exitFn(code);
 }
 
@@ -577,20 +585,51 @@ function hasRequiredVitestApi(instance) {
   );
 }
 
-async function createVitestInstance(mod, msg) {
-  const cli = buildCliOptions(msg);
-  const viteOverrides = { server: { watch: null } };
-  if (msg.workerCacheDir) viteOverrides.cacheDir = msg.workerCacheDir;
+function initSchemataRuntime(mod, msg) {
+  let customPoolRunner = null;
+  persistentPoolCtrl = null;
+  schemataState = null;
+  if (!msg.schemata) return null;
+  const usePool = msg.schemata.persistentPool === true
+    && msg.schemata.isolate === false
+    && typeof mod.ThreadsPoolWorker === 'function';
+  if (usePool) {
+    const built = createPersistentThreadsPool(mod.ThreadsPoolWorker);
+    persistentPoolCtrl = built.ctrl;
+    customPoolRunner = built.poolRunner;
+  }
+  schemataState = createSchemataState(msg.schemata, workerCwd, Boolean(customPoolRunner));
+  return customPoolRunner;
+}
+
+function attachVitePlugins(viteOverrides, msg) {
+  if (schemataState) {
+    const plugins = createSchemataPlugins(msg, schemataState);
+    if (plugins.length > 0) viteOverrides.plugins = plugins;
+    return;
+  }
   const explicitProject = Array.isArray(msg.cliOptions?.project) && msg.cliOptions.project.length > 0;
   if (msg.pruneProjects !== false && !explicitProject && Array.isArray(msg.filters) && msg.filters.length > 0) {
     viteOverrides.plugins = [createProjectPrunePlugin(msg.filters, () => { prunedProjects = true; })];
   }
+}
+
+async function createVitestInstance(mod, msg) {
+  const customPoolRunner = initSchemataRuntime(mod, msg);
+  const cli = buildCliOptions(msg, customPoolRunner);
+  const viteOverrides = { server: { watch: null } };
+  if (msg.workerCacheDir) viteOverrides.cacheDir = msg.workerCacheDir;
+  attachVitePlugins(viteOverrides, msg);
   const instance = await mod.createVitest('test', cli, viteOverrides, {
     stdout: process.stderr,
     stderr: process.stderr,
   });
-  if (instance) {
-    instance.sequencer = new PreserveOrderSequencer(instance);
+  if (instance) instance.sequencer = new PreserveOrderSequencer(instance);
+  if (schemataState) {
+    applySchemataPostInit(instance, schemataState, customPoolRunner);
+    if (schemataState.prunedProjectsCount < schemataState.originalProjectsCount) {
+      prunedProjects = true;
+    }
   }
   return instance;
 }
@@ -598,12 +637,14 @@ async function createVitestInstance(mod, msg) {
 async function handleInit(msg) {
   workerCwd = msg.cwd || process.cwd();
   prunedProjects = false;
+  lastInitMsg = msg;
   let mod;
   try {
     mod = await loadVitestNode(workerCwd);
   } catch (err) {
     return failReply(msg.id, 'unsupported', err);
   }
+  vitestMod = mod;
   if (!mod || typeof mod.createVitest !== 'function') {
     return failReply(msg.id, 'unsupported', 'vitest/node lacks createVitest');
   }
@@ -617,6 +658,79 @@ async function handleInit(msg) {
     send({ v: 1, id: msg.id, ok: true, kind: 'ready', specCount: specs.length });
   } catch (err) {
     failReply(msg.id, 'init_failed', err);
+  }
+}
+
+async function handleSwitchIsolate(msg) {
+  if (!vitestMod || !lastInitMsg || !lastInitMsg.schemata) {
+    return failReply(msg.id, 'error', 'cannot switch isolate without schemata init');
+  }
+  try {
+    await closeActiveVitest();
+    prunedProjects = false;
+    const nextInit = {
+      ...lastInitMsg,
+      schemata: { ...lastInitMsg.schemata, isolate: true, persistentPool: false },
+    };
+    lastInitMsg = nextInit;
+    vitest = await createVitestInstance(vitestMod, nextInit);
+    specs = await vitest.getRelevantTestSpecifications(nextInit.filters || []);
+    if (specs.length === 0) return failReply(msg.id, 'no_specs', 'No matching specs after isolate switch');
+    send({ v: 1, id: msg.id, ok: true, kind: 'ready', specCount: specs.length });
+  } catch (err) {
+    failReply(msg.id, 'init_failed', err);
+  }
+}
+
+async function invalidateSchemataEntries(entries) {
+  if (persistentPoolCtrl) await persistentPoolCtrl.recycle();
+  for (const entry of entries) {
+    resetVitestBeforeRun(vitest, workerCwd, entry.targetFileRel, entry.targetFileAbs);
+  }
+}
+
+async function reloadSchemataSpecs(msg) {
+  if (typeof vitest.clearSpecificationsCache === 'function') {
+    vitest.clearSpecificationsCache();
+  }
+  if (vitest.config) {
+    vitest.config.changed = false;
+    vitest.config.related = shouldAttachRelated(msg) ? [msg.relatedSource] : undefined;
+  }
+  vitest.sequencer = new PreserveOrderSequencer(vitest);
+  specs = await vitest.getRelevantTestSpecifications(msg.filters);
+  if (specs.length === 0) {
+    const kind = prunedProjects ? 'pruned_project_miss' : 'no_specs';
+    const detail = prunedProjects ? 'Retarget filters did not match pruned inline projects' : 'No matching test specifications';
+    return failReply(msg.id, kind, detail);
+  }
+  return null;
+}
+
+async function applySchemataFilesUpdate(files) {
+  const prevEntries = replaceSchemataFiles(schemataState, files, workerCwd);
+  if (lastInitMsg && lastInitMsg.schemata) {
+    lastInitMsg = { ...lastInitMsg, schemata: { ...lastInitMsg.schemata, files } };
+  }
+  await invalidateSchemataEntries([...prevEntries, ...schemataState.entries]);
+}
+
+async function applySchemataFiltersUpdate(msg) {
+  if (lastInitMsg) {
+    lastInitMsg = { ...lastInitMsg, filters: msg.filters, relatedSource: msg.relatedSource || null };
+  }
+  await reloadSchemataSpecs(msg);
+  return specs.length > 0;
+}
+
+async function handleSetSchemataFiles(msg) {
+  if (!vitest || !schemataState) return failReply(msg.id, 'error', 'schemata not initialized');
+  try {
+    if (Array.isArray(msg.files)) await applySchemataFilesUpdate(msg.files);
+    if (Array.isArray(msg.filters) && !(await applySchemataFiltersUpdate(msg))) return;
+    send({ v: 1, id: msg.id, ok: true, kind: 'ready', specCount: specs.length });
+  } catch (err) {
+    failReply(msg.id, 'error', err);
   }
 }
 
@@ -704,6 +818,7 @@ async function handleWiden(msg) {
   try {
     vitest.config.related = undefined;
     vitest.config.changed = false;
+    if (lastInitMsg) lastInitMsg = { ...lastInitMsg, filters: [], relatedSource: null };
     specs = await vitest.globTestSpecifications([]);
     if (specs.length === 0) return failReply(msg.id, 'no_specs', 'No test specifications after widening');
     send({ v: 1, id: msg.id, ok: true, kind: 'ready', specCount: specs.length });
@@ -767,49 +882,78 @@ function buildRunExtra(summary, routed, msg) {
   return extra;
 }
 
+async function prepareRunRequest(msg, isSchemata) {
+  if (isSchemata) {
+    await prepareSchemataRun({
+      vitest,
+      state: schemataState,
+      poolCtrl: persistentPoolCtrl,
+      msg,
+      cwd: workerCwd,
+      resetFn: resetVitestBeforeRun,
+      clearStateFn: clearVitestState,
+    });
+    return;
+  }
+  resetVitestBeforeRun(vitest, workerCwd, msg.mutatedFileRel || null, msg.mutatedFileAbs || null);
+  invalidateFileItems(vitest, workerCwd, msg.extraMutatedFiles);
+}
+
+async function handleRunFailure(msg, isSchemata, t0, err) {
+  if (persistentPoolCtrl) await persistentPoolCtrl.recycle().catch(() => {});
+  // In Schemata mode, runner/transport exceptions are reported as `driver_error` so Rust
+  // retries in isolate:true / subprocess instead of falsely marking the mutant KILLED.
+  if (isSchemata) {
+    failReply(msg.id, 'driver_error', err);
+    return;
+  }
+  const seconds = (performance.now() - t0) / 1000;
+  sendRunResult(
+    msg.id,
+    seconds,
+    { passed: false, failedTests: 0, totalTests: 0, executedTests: 0, unhandledErrors: 1, outputTail: errorText(err) },
+    true,
+  );
+}
+
 async function handleRun(msg) {
   if (!vitest) return failReply(msg.id, 'error', 'Vitest not initialized');
   const t0 = performance.now();
-  resetVitestBeforeRun(vitest, workerCwd, msg.mutatedFileRel || null, msg.mutatedFileAbs || null);
-  invalidateFileItems(vitest, workerCwd, msg.extraMutatedFiles);
+  const isSchemata = Boolean(schemataState && schemataState.entries.length > 0);
+  await prepareRunRequest(msg, isSchemata);
   const detachProbe = attachProbeSetupFile(vitest, msg.probeSetupFile || null);
   const routed = resolveRoutedSpecs(specs, msg.routeSpecs, workerCwd);
   try {
     const summary = await runSpecsWithFallback(routed || specs, routed, msg);
     const seconds = (performance.now() - t0) / 1000;
     if (isZeroExecution(summary)) return failReply(msg.id, 'error', 'zero test modules executed');
+    if (persistentPoolCtrl && summary.unhandledErrors > 0) await persistentPoolCtrl.recycle();
     sendRunResult(msg.id, seconds, summary, false, buildRunExtra(summary, routed, msg));
   } catch (err) {
-    const seconds = (performance.now() - t0) / 1000;
-    sendRunResult(
-      msg.id,
-      seconds,
-      { passed: false, failedTests: 0, totalTests: 0, executedTests: 0, unhandledErrors: 1, outputTail: errorText(err) },
-      true,
-    );
+    await handleRunFailure(msg, isSchemata, t0, err);
   } finally {
     detachProbe();
   }
 }
 
+const OP_HANDLERS = {
+  init: handleInit,
+  retarget: handleRetarget,
+  switch_isolate: handleSwitchIsolate,
+  set_schemata_files: handleSetSchemataFiles,
+  widen: handleWiden,
+  run: handleRun,
+};
+
 async function dispatchMessage(msg) {
-  switch (msg.op) {
-    case 'init':
-      return handleInit(msg);
-    case 'retarget':
-      return handleRetarget(msg);
-    case 'widen':
-      return handleWiden(msg);
-    case 'run':
-      return handleRun(msg);
-    case 'close':
-      send({ v: 1, id: msg.id, ok: true, kind: 'closed' });
-      return shutdown(0);
-    default: {
-      const id = msg.id ?? -1;
-      send({ v: 1, id, ok: false, kind: 'error', error: `unknown op: ${msg.op}` });
-    }
+  if (msg.op === 'close') {
+    send({ v: 1, id: msg.id, ok: true, kind: 'closed' });
+    return shutdown(0);
   }
+  const handler = OP_HANDLERS[msg.op];
+  if (handler) return handler(msg);
+  const id = msg.id ?? -1;
+  send({ v: 1, id, ok: false, kind: 'error', error: `unknown op: ${msg.op}` });
 }
 
 async function processInputLine(line) {
@@ -857,22 +1001,32 @@ if (isDirectEntry()) {
 export {
   PreserveOrderSequencer,
   SENTINEL,
+  STATE_GUARD_SETUP_SOURCE,
+  VIRTUAL_STATE_GUARD_BASENAME,
   attachProbeSetupFile,
   buildCliOptions,
   collectCandidatePaths,
+  createPersistentThreadsPool,
+  createSchemataPlugins,
+  createSchemataState,
   dispatchMessage,
   errorText,
   extractSpecDiagnostics,
   handleInit,
   handleRetarget,
   handleRun,
+  handleSetSchemataFiles,
+  handleSwitchIsolate,
   handleWiden,
   invalidateGraphPaths,
   isDirectEntry,
   loadVitestNode,
+  matchesAnyGlob,
   processInputLine,
   promoteFailingSpec,
+  pruneInlineProjects,
   pruneInlineProjectsConfig,
+  replaceSchemataFiles,
   resetDriverState,
   resetVitestBeforeRun,
   resolveRoutedSpecs,

@@ -30,7 +30,7 @@ enum ProbeHost {
     WrapExpr(usize, usize),
 }
 
-fn ts_language(grammar: &str) -> Option<tree_sitter::Language> {
+pub(crate) fn ts_language(grammar: &str) -> Option<tree_sitter::Language> {
     match grammar {
         "typescript" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),

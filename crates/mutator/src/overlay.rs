@@ -14,7 +14,8 @@ use crate::model::Site;
 use crate::path_util::{relative_posix, resolve_path};
 use crate::routing::TieredSpecs;
 use crate::runner::{
-    BaselineCache, BaselineKey, Command, Runner, TestPlan, TimeoutPolicy, display_command,
+    BaselineCache, BaselineKey, Command, Runner, SchemataMode, TestPlan, TimeoutPolicy,
+    display_command,
 };
 
 /// Directories excluded from worker symlink overlays.
@@ -651,6 +652,7 @@ pub(crate) struct FileExecutionRequest<'a> {
     pub full_graph: bool,
     pub timeout_policy: TimeoutPolicy,
     pub max_workers: Option<usize>,
+    pub schemata_mode: SchemataMode,
     pub checkpoint: Option<&'a dyn CheckpointSink>,
 }
 

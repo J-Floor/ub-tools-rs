@@ -19,6 +19,8 @@ pub mod probe;
 pub mod report;
 pub mod routing;
 pub mod runner;
+pub mod schemata;
+pub(crate) mod schemata_runner;
 pub mod sites;
 pub mod sources;
 pub(crate) mod vitest;

@@ -9,7 +9,9 @@ use crate::metrics::{load_history, source_key, write_results};
 use crate::model::{FormResult, History, RunResult, ScanFileData, Site};
 use crate::path_util::{resolve_path, to_posix};
 use crate::report::format_scan;
-use crate::runner::{Command, PersistentRunnerMode, Runner, TestPlan, TestPlanRequest, TimeoutPolicy};
+use crate::runner::{
+    Command, PersistentRunnerMode, Runner, SchemataMode, TestPlan, TestPlanRequest, TimeoutPolicy,
+};
 use crate::workers::{
     CheckpointSink, FileExecutionRequest, PlanExecutionOutcome, WorkerContext, execute_file_plan,
 };
@@ -401,6 +403,7 @@ pub struct MutateOptions<'a> {
     pub timeout_factor: f64,
     pub timeout_cap: Option<f64>,
     pub persistent_mode: PersistentRunnerMode,
+    pub schemata_mode: SchemataMode,
     pub full_graph: bool,
     pub mutation_warning: i64,
     pub max_workers: Option<usize>,
@@ -684,6 +687,58 @@ struct SelectedExecutionContext<'a> {
     selected: &'a [Site],
 }
 
+fn can_skip_import_graph_for_schemata(
+    opts: &MutateOptions<'_>,
+    language: &str,
+    allows_persistent: bool,
+) -> bool {
+    opts.schemata_mode != SchemataMode::Disabled
+        && opts.persistent_mode != PersistentRunnerMode::Disabled
+        && allows_persistent
+        && crate::schemata::supports_language(language)
+        && opts
+            .test_command
+            .is_some_and(crate::vitest::override_has_explicit_vitest_filters)
+}
+
+fn map_plan_execution_outcome(
+    outcome: PlanExecutionOutcome,
+    file_key: &str,
+    outcomes: &mut HashMap<String, String>,
+) -> Result<(), Box<RunResult>> {
+    match outcome {
+        PlanExecutionOutcome::Completed {
+            outcomes: executed_outcomes,
+        } => {
+            outcomes.extend(executed_outcomes);
+            Ok(())
+        }
+        PlanExecutionOutcome::BaselineFailed {
+            command_display,
+            output_tail,
+        } => Err(Box::new(baseline_failure(
+            file_key,
+            &command_display,
+            &output_tail,
+        ))),
+        PlanExecutionOutcome::TimeoutCapTooLow { message } => {
+            eprintln!("[mutator] FAIL: {message}");
+            Err(Box::new(RunResult {
+                path: file_key.to_string(),
+                baseline_failed: true,
+                baseline_message: message,
+                ..Default::default()
+            }))
+        }
+        PlanExecutionOutcome::OverlayError(err) => Err(Box::new(RunResult {
+            path: file_key.to_string(),
+            baseline_failed: true,
+            baseline_message: format!("Worker overlay error: {err}"),
+            ..Default::default()
+        })),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
     exec: &SelectedExecutionContext<'_>,
@@ -705,7 +760,16 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
             &mut owned_ctx
         }
     };
-    let importers_depth = ctx_ref.importers_with_depth(&exec.loaded.root, &exec.loaded.file_key);
+    let skip_graph = can_skip_import_graph_for_schemata(
+        opts,
+        exec.loaded.language,
+        runner.allows_persistent_sessions(),
+    );
+    let importers_depth = if skip_graph {
+        HashMap::new()
+    } else {
+        ctx_ref.importers_with_depth(&exec.loaded.root, &exec.loaded.file_key)
+    };
     let importers: HashSet<String> = importers_depth.keys().cloned().collect();
     let plan = resolve_test_plan(
         provider,
@@ -718,17 +782,15 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
     );
     let pkg_dir = crate::runner::nearest(&exec.loaded.path, "package.json", &exec.loaded.root)
         .unwrap_or_else(|| exec.loaded.root.clone());
-    let tiered_specs = if importers_depth.is_empty() {
-        None
-    } else {
-        Some(crate::routing::partition_tiered_specs(
+    let tiered_specs = (!importers_depth.is_empty()).then(|| {
+        crate::routing::partition_tiered_specs(
             &exec.loaded.file_key,
             &importers_depth,
             &exec.loaded.root,
             &pkg_dir,
             provider,
-        ))
-    };
+        )
+    });
     let checkpointer = (!opts.no_metrics).then(|| {
         EdnCheckpointer::new(
             &exec.loaded.root,
@@ -756,39 +818,11 @@ fn execute_selected_sites<R: Runner + Sync, E: EngineProvider>(
             max_seconds: opts.timeout_cap,
         },
         max_workers: opts.max_workers,
+        schemata_mode: opts.schemata_mode,
         checkpoint: checkpointer.as_ref().map(|c| c as &dyn CheckpointSink),
     };
-    match execute_file_plan(&exec_req, runner, baselines, ctx_ref) {
-        PlanExecutionOutcome::Completed {
-            outcomes: executed_outcomes,
-        } => {
-            outcomes.extend(executed_outcomes);
-            Ok(())
-        }
-        PlanExecutionOutcome::BaselineFailed {
-            command_display,
-            output_tail,
-        } => Err(Box::new(baseline_failure(
-            &exec.loaded.file_key,
-            &command_display,
-            &output_tail,
-        ))),
-        PlanExecutionOutcome::TimeoutCapTooLow { message } => {
-            eprintln!("[mutator] FAIL: {message}");
-            Err(Box::new(RunResult {
-                path: exec.loaded.file_key.clone(),
-                baseline_failed: true,
-                baseline_message: message,
-                ..Default::default()
-            }))
-        }
-        PlanExecutionOutcome::OverlayError(err) => Err(Box::new(RunResult {
-            path: exec.loaded.file_key.clone(),
-            baseline_failed: true,
-            baseline_message: format!("Worker overlay error: {err}"),
-            ..Default::default()
-        })),
-    }
+    let outcome = execute_file_plan(&exec_req, runner, baselines, ctx_ref);
+    map_plan_execution_outcome(outcome, &exec.loaded.file_key, outcomes)
 }
 
 fn count_executed_outcomes(
@@ -1497,6 +1531,7 @@ mod tests {
             timeout_factor: 10.0,
             timeout_cap: None,
             persistent_mode: PersistentRunnerMode::Auto,
+            schemata_mode: SchemataMode::Auto,
             full_graph: false,
             mutation_warning: 50,
             max_workers: Some(1),
@@ -1948,6 +1983,7 @@ mod tests {
                 timeout_factor: 10.0,
                 timeout_cap: None,
                 persistent_mode: PersistentRunnerMode::Disabled,
+                schemata_mode: SchemataMode::Auto,
                 full_graph: false,
                 mutation_warning: 50,
                 max_workers: Some(1),

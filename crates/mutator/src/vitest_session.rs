@@ -23,7 +23,8 @@ use crate::routing::{CoverageRouter, SiteRoute, TieredSpecs};
 use crate::runner::{BaselineCache, BaselineKey, Command, Runner, display_command};
 use crate::vitest::{
     FilterSource, RetargetOutcome, RouteSpec, RunScript, SpawnOutcome, SpecDiag, VitestConfig,
-    VitestDriverError, VitestRunOutcome, VitestWorker, WorkerSpawnSpec, write_run_script,
+    VitestDriverError, VitestRunOutcome, VitestWorker, WorkerSpawnSpec, ensure_probe_setup_in,
+    write_run_script,
 };
 
 const MAX_WORKER_RESTARTS: usize = 2;
@@ -45,7 +46,7 @@ pub(crate) struct PoolKey {
 }
 
 impl PoolKey {
-    fn from_config(root_resolved: &Path, cwd: &Path, config: &VitestConfig) -> Self {
+    pub(crate) fn from_config(root_resolved: &Path, cwd: &Path, config: &VitestConfig) -> Self {
         Self {
             root_resolved: root_resolved.to_path_buf(),
             cwd_resolved: resolve_path(cwd),
@@ -144,14 +145,7 @@ impl ReusableVitestPool {
     }
 
     fn ensure_probe_setup(&mut self) -> std::io::Result<PathBuf> {
-        if let Some(p) = &self.probe_setup_path
-            && p.is_file()
-        {
-            return Ok(p.clone());
-        }
-        let p = write_run_script(&self.base, RunScript::ProbeSetup)?;
-        self.probe_setup_path = Some(p.clone());
-        Ok(p)
+        ensure_probe_setup_in(&self.base, &mut self.probe_setup_path)
     }
 
     fn update_existing_overlays(
@@ -389,6 +383,7 @@ fn spawn_worker0_fresh(
         boot_timeout: args.boot_timeout,
         verbose: args.verbose,
         prune_projects,
+        schemata: None,
     });
     match res {
         Ok(SpawnOutcome::Ready(w)) => {
@@ -835,6 +830,7 @@ impl VitestWorkerSlot {
             boot_timeout: self.boot_timeout,
             verbose: self.verbose,
             prune_projects,
+            schemata: None,
         });
         match res {
             Ok(SpawnOutcome::Ready(w)) => Some(w),

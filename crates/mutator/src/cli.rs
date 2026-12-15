@@ -25,7 +25,7 @@ use crate::report::{
     MutateReport, format_mutate_json, format_results, format_scan, format_scan_json,
     format_site_log,
 };
-use crate::runner::{CommandRunner, PersistentRunnerMode};
+use crate::runner::{CommandRunner, PersistentRunnerMode, SchemataMode};
 use crate::sources::{DiscoverProvider, is_mutable_source, is_skipped_test, iter_source_files};
 use crate::workers::WorkerContext;
 
@@ -98,6 +98,10 @@ Options:
                                 seconds.
   --no-persistent-runner        Disable persistent Vitest worker reuse and run
                                 one subprocess per mutant.
+  --no-schemata                 Disable zero-overlay in-memory Vitest mutant
+                                schemata and use disk-overlay workers.
+  --isolate                     Force Vitest module isolation (isolate: true)
+                                instead of default isolate: false reuse.
   --full-graph                  Escalate surviving JS/TS/Vue mutants across the
                                 full unbounded transitive import graph (default
                                 caps auto-discovery at depth <= 2).
@@ -204,6 +208,8 @@ pub struct Options {
     pub timeout_factor: f64,
     pub timeout: Option<f64>,
     pub no_persistent_runner: bool,
+    pub no_schemata: bool,
+    pub isolate: bool,
     pub full_graph: bool,
     pub mutation_warning: i64,
     pub max_workers: Option<usize>,
@@ -238,6 +244,8 @@ impl Default for Options {
             timeout_factor: 10.0,
             timeout: None,
             no_persistent_runner: false,
+            no_schemata: false,
+            isolate: false,
             full_graph: false,
             mutation_warning: 50,
             max_workers: None,
@@ -437,10 +445,19 @@ fn parse_mutation_warning(raw: &str) -> Result<i64, String> {
     }
 }
 
-fn apply_cli_mode_flag(options: &mut Options, arg: &str) -> bool {
+fn apply_cli_runner_flag(options: &mut Options, arg: &str) -> bool {
     match arg {
         "--no-persistent-runner" => options.no_persistent_runner = true,
+        "--no-schemata" => options.no_schemata = true,
+        "--isolate" => options.isolate = true,
         "--full-graph" => options.full_graph = true,
+        _ => return false,
+    }
+    true
+}
+
+fn apply_cli_mode_flag(options: &mut Options, arg: &str) -> bool {
+    match arg {
         "--no-coverage" => options.no_coverage = true,
         "--use-existing-coverage" | "--reuse-coverage" => options.use_existing_coverage = true,
         "--scan" => options.scan = true,
@@ -542,7 +559,10 @@ fn apply_cli_numeric_flag(
 
 fn apply_cli_arg(options: &mut Options, args: &[String], index: &mut usize) -> Result<(), String> {
     let arg = args[*index].as_str();
-    if apply_cli_mode_flag(options, arg) || apply_cli_output_flag(options, arg) {
+    if apply_cli_runner_flag(options, arg)
+        || apply_cli_mode_flag(options, arg)
+        || apply_cli_output_flag(options, arg)
+    {
         *index += 1;
         return Ok(());
     }
@@ -1405,6 +1425,13 @@ fn mutate_single_file<P: CliProvider + Sync>(
         } else {
             PersistentRunnerMode::Auto
         },
+        schemata_mode: if options.no_schemata {
+            SchemataMode::Disabled
+        } else if options.isolate {
+            SchemataMode::Isolated
+        } else {
+            SchemataMode::Auto
+        },
         full_graph: options.full_graph,
         mutation_warning: options.mutation_warning,
         max_workers: options.max_workers,
@@ -1571,7 +1598,7 @@ fn build_single_batch_target<P: CliProvider + Sync>(
     path: &Path,
 ) -> Option<BatchProbeTarget> {
     let language = ctx.provider.language_of(path)?;
-    if !matches!(language, "typescript" | "vue") {
+    if !crate::schemata::supports_language(language) {
         return None;
     }
     let original = std::fs::read(path).ok()?;
@@ -2460,5 +2487,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(print_help(&err_help), 1);
+    }
+
+    #[test]
+    fn parses_isolate_no_schemata_and_full_graph_flags() {
+        let defaults = parse_args_with_help(&[], "HELP");
+        assert!(!defaults.isolate);
+        assert!(!defaults.no_schemata);
+        assert!(!defaults.full_graph);
+
+        let isolated = parse_args_with_help(&["--isolate".to_string()], "HELP");
+        assert!(isolated.isolate);
+        assert!(!isolated.no_schemata);
+
+        let disabled = parse_args_with_help(
+            &["--no-schemata".to_string(), "--full-graph".to_string()],
+            "HELP",
+        );
+        assert!(disabled.no_schemata);
+        assert!(disabled.full_graph);
+        assert!(!disabled.isolate);
+
+        let help = help_text(&["node_modules"], &["tests"]);
+        assert!(help.contains("--isolate"));
+        assert!(help.contains("--no-schemata"));
+        assert!(help.contains("--full-graph"));
     }
 }

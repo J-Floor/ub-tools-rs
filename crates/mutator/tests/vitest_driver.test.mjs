@@ -7,22 +7,30 @@ import path from 'node:path';
 import {
   PreserveOrderSequencer,
   SENTINEL,
+  STATE_GUARD_SETUP_SOURCE,
   attachProbeSetupFile,
   buildCliOptions,
   collectCandidatePaths,
+  createPersistentThreadsPool,
+  createSchemataPlugins,
+  createSchemataState,
   dispatchMessage,
   errorText,
   extractSpecDiagnostics,
   handleInit,
   handleRetarget,
   handleRun,
+  handleSetSchemataFiles,
+  handleSwitchIsolate,
   handleWiden,
   invalidateGraphPaths,
   isDirectEntry,
   loadVitestNode,
   processInputLine,
   promoteFailingSpec,
+  pruneInlineProjects,
   pruneInlineProjectsConfig,
+  replaceSchemataFiles,
   resetDriverState,
   resetVitestBeforeRun,
   resolveRoutedSpecs,
@@ -36,6 +44,7 @@ import {
   toRelPosix,
   trimTail,
 } from '../src/vitest_driver.mjs';
+import { invalidateMockImporters, runStateGuardStep } from '../src/vitest_schemata.mjs';
 
 function captureIpc() {
   const lines = [];
@@ -880,6 +889,427 @@ test('production driver features: PreserveOrderSequencer, sharedViteServer, inli
   assert.equal(vMod.calls.clearedSpecCache, 1);
   assert.ok(vMod.calls.invalidated.some((p) => p.endsWith('src/a.ts')));
   assert.deepEqual(byId.get(5), { v: 1, id: 5, ok: true, kind: 'ready', specCount: 1 });
+
+  setIpcWriter();
+  resetDriverState();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Schemata config: project pruning, PreserveOrderSequencer, and fsModuleCache policy', () => {
+  const exclusive = [
+    'src/domain/customer-service/services/__tests__/customer-service-health-runtime.performance.spec.ts',
+    'tests/main/external-client-control/observation-agent-e2e.spec.ts',
+    'src/platforms/adapters/pinduoduo/messaging/inbound/__tests__/session-projection-source.spec.ts',
+    'src/platforms/adapters/jingdong/runtime/__tests__/page-bridge.spec.ts',
+  ];
+  const nonIsolated = ['src/domain/**/*.spec.{ts,tsx}', 'scripts/**/*.spec.{ts,tsx}'];
+  const projects = [
+    {
+      extends: true,
+      test: {
+        name: 'default',
+        include: ['src/**/*.spec.{ts,tsx}', 'tests/**/*.spec.{ts,tsx}', 'scripts/**/*.spec.{ts,tsx}'],
+        exclude: [...exclusive, ...nonIsolated],
+      },
+    },
+    {
+      extends: true,
+      test: {
+        name: 'non-isolated-node',
+        include: nonIsolated,
+        exclude: [...exclusive],
+        isolate: false,
+      },
+    },
+    { extends: true, test: { name: 'exclusive-performance-budget', include: [exclusive[0]] } },
+    { extends: true, test: { name: 'exclusive-agent-subprocess', include: [exclusive[1]] } },
+    { extends: true, test: { name: 'exclusive-ipc-noise', include: [exclusive[2]] } },
+    { extends: true, test: { name: 'exclusive-no-process-isolation', include: [exclusive[3]] } },
+  ];
+
+  const r1 = pruneInlineProjects(
+    projects,
+    ['src/renderer/src/features/knowledge-base/utils/__tests__/customer-service-display.spec.ts'],
+    '/repo',
+  );
+  assert.equal(r1.originalCount, 6);
+  assert.equal(r1.prunedCount, 1);
+  assert.equal(r1.projects[0].test.name, 'default');
+
+  const r2 = pruneInlineProjects(projects, ['src/domain/knowledge-base/__tests__/foo.spec.ts'], '/repo');
+  assert.equal(r2.prunedCount, 1);
+  assert.equal(r2.projects[0].test.name, 'non-isolated-node');
+
+  const r3 = pruneInlineProjects(projects, ['src/renderer/src/a.spec.ts', 'src/domain/b.spec.ts'], '/repo');
+  assert.equal(r3.prunedCount, 2);
+
+  const r4 = pruneInlineProjects(projects, [exclusive[0]], '/repo');
+  assert.equal(r4.prunedCount, 1);
+  assert.equal(r4.projects[0].test.name, 'exclusive-performance-budget');
+
+  // Unmatched substring falls back safely to all 6 projects
+  const r5 = pruneInlineProjects(projects, ['customer-service-display'], '/repo');
+  assert.equal(r5.prunedCount, 6);
+
+  // Schemata CLI options enable sharedViteServer + PreserveOrderSequencer + fsModuleCache (no deprecated experimental)
+  const cli = buildCliOptions({
+    filters: ['src/a.spec.ts'],
+    schemata: {
+      sharedViteServer: true,
+      fsModuleCache: true,
+      fsModuleCachePath: '/tmp/cache',
+      isolate: false,
+    },
+  });
+  assert.equal(cli.sharedViteServer, true);
+  assert.equal(cli.fsModuleCache, true);
+  assert.equal(cli.fsModuleCachePath, '/tmp/cache');
+  assert.equal(cli.isolate, false);
+  assert.equal(cli.experimental, undefined);
+  assert.equal(cli.sequence.sequencer, PreserveOrderSequencer);
+});
+
+test('Schemata plugin: multi-file transform map, Vue ?query skip, fsModuleCache bypass, and persistent pool', async () => {
+  const vueAbs = path.resolve('/repo/src/Modal.vue');
+  const tsAbs = path.resolve('/repo/src/util.ts');
+  const schemataCfg = {
+    isolate: false,
+    files: [
+      {
+        targetFileRel: 'src/Modal.vue',
+        targetFileAbs: vueAbs,
+        schemataSource: '<template></template><script setup>const x = __mut_id();</script>',
+      },
+      {
+        targetFileRel: 'src/util.ts',
+        targetFileAbs: tsAbs,
+        schemataSource: 'export const f = () => __mut_id();',
+      },
+    ],
+  };
+  const state = createSchemataState(schemataCfg, '/repo', true);
+  const plugins = createSchemataPlugins({ cwd: '/repo', filters: ['src/Modal.spec.ts'], schemata: schemataCfg }, state);
+  const [configPlugin, transformPlugin] = plugins;
+  assert.equal(configPlugin.api.vitest.ignoreFsModuleCache, true);
+  assert.equal(transformPlugin.api.vitest.ignoreFsModuleCache, true);
+
+  let keyGen = null;
+  configPlugin.configureVitest({ defineCacheKeyGenerator: (cb) => { keyGen = cb; } });
+  assert.equal(keyGen({ id: toPosix(vueAbs) }), false);
+  assert.equal(keyGen({ id: `${toPosix(vueAbs)}?vue&type=script&setup=true&lang.ts` }), false);
+  assert.equal(keyGen({ id: toPosix(tsAbs) }), false);
+  assert.equal(keyGen({ id: state.stateGuardVirtualId }), false);
+  assert.equal(keyGen({ id: '/repo/node_modules/vue/dist/vue.esm.js' }), undefined);
+
+  assert.equal(transformPlugin.transform('<orig>', toPosix(vueAbs)).code, schemataCfg.files[0].schemataSource);
+  assert.equal(transformPlugin.transform('<orig>', toPosix(tsAbs)).code, schemataCfg.files[1].schemataSource);
+  assert.equal(state.transformCount, 2);
+  assert.equal(transformPlugin.transform('<compiled>', `${toPosix(vueAbs)}?vue&type=script`), null);
+  assert.equal(transformPlugin.transform('<other>', '/repo/src/other.ts'), null);
+
+  state.entries[0].fallbackSource = '<template></template><script setup>fallback</script>';
+  assert.equal(transformPlugin.transform('<orig>', toPosix(vueAbs)).code, state.entries[0].fallbackSource);
+  assert.equal(transformPlugin.transform('<orig>', toPosix(tsAbs)).code, schemataCfg.files[1].schemataSource);
+
+  const nextAbs = path.resolve('/repo/src/next.ts');
+  const prev = replaceSchemataFiles(
+    state,
+    [{ targetFileRel: 'src/next.ts', targetFileAbs: nextAbs, schemataSource: 'export const n = 1;' }],
+    '/repo',
+  );
+  assert.equal(prev.length, 2);
+  assert.equal(transformPlugin.transform('<orig>', toPosix(vueAbs)), null);
+  assert.equal(transformPlugin.transform('<orig>', toPosix(nextAbs)).code, 'export const n = 1;');
+
+  assert.equal(transformPlugin.resolveId(state.stateGuardVirtualId), state.stateGuardVirtualId);
+  assert.equal(transformPlugin.load(state.stateGuardVirtualId), STATE_GUARD_SETUP_SOURCE);
+
+  let innerStarts = 0;
+  let innerStops = 0;
+  let innerSent = [];
+  class FakeThreadsPoolWorker {
+    constructor() {
+      this._thread = null;
+      this._listeners = new Map();
+    }
+    async start() {
+      innerStarts += 1;
+      this._thread = { fake: true };
+    }
+    async stop() {
+      innerStops += 1;
+      this._thread = null;
+    }
+    on(ev, cb) {
+      if (!this._listeners.has(ev)) this._listeners.set(ev, new Set());
+      this._listeners.get(ev).add(cb);
+    }
+    off(ev, cb) {
+      this._listeners.get(ev)?.delete(cb);
+    }
+    send(msg) {
+      innerSent.push(msg);
+      if (msg.type === 'start') {
+        for (const cb of this._listeners.get('message') || []) {
+          cb({ type: 'started', __vitest_worker_response__: true });
+        }
+      }
+      if (msg.type === 'run') {
+        for (const cb of this._listeners.get('message') || []) {
+          cb({ type: 'testfileFinished', __vitest_worker_response__: true, run: msg.run });
+        }
+      }
+    }
+  }
+
+  const { ctrl, poolRunner } = createPersistentThreadsPool(FakeThreadsPoolWorker);
+  const w1 = poolRunner.createPoolWorker({ project: { name: 'default' }, environment: { name: 'node' } });
+  await w1.start();
+  const w1Msgs = [];
+  w1.on('message', (m) => w1Msgs.push(m));
+  w1.send({ type: 'start', __vitest_worker_request__: true });
+  w1.send({ type: 'run', __vitest_worker_request__: true, run: 1 });
+  w1.send({ type: 'stop', __vitest_worker_request__: true });
+  await new Promise((r) => setTimeout(r, 10));
+  await w1.stop();
+
+  assert.equal(innerStarts, 1);
+  assert.equal(innerStops, 0);
+  assert.ok(w1Msgs.some((m) => m.type === 'stopped'));
+
+  const w2 = poolRunner.createPoolWorker({ project: { name: 'default' }, environment: { name: 'node' } });
+  await w2.start();
+  const w2Msgs = [];
+  w2.on('message', (m) => w2Msgs.push(m));
+  w2.send({ type: 'start', __vitest_worker_request__: true });
+  w2.send({ type: 'run', __vitest_worker_request__: true, run: 2 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(innerStarts, 1);
+  assert.equal(ctrl.spawnCount, 1);
+  assert.equal(ctrl.reuseCount, 1);
+  assert.equal(innerSent.filter((m) => m.type === 'start').length, 1);
+  assert.equal(innerSent.filter((m) => m.type === 'run').length, 2);
+  assert.equal(w1Msgs.filter((m) => m.run === 2).length, 0);
+  assert.equal(w2Msgs.filter((m) => m.run === 2).length, 1);
+
+  await ctrl.shutdown();
+  assert.equal(innerStops, 1);
+});
+
+test('Generic state guard resets plain window descriptors, setter window, DOM, storage, globals, probing hook, and mock importers', () => {
+  const symLeak = Symbol('leaked');
+  const storeData = new Map();
+  const fakeStorage = {
+    get length() { return storeData.size; },
+    setItem(k, v) { storeData.set(k, v); },
+    clear() { storeData.clear(); },
+  };
+  const hitHook = () => {};
+  const plainRt = {
+    __vitest_worker__: { providedContext: { __mutator_active__: 0, __mutator_probing__: true } },
+    __MUTATOR_HIT__: hitHook,
+    localStorage: fakeStorage,
+    window: { existing: 'initial', removable: 123 },
+    document: { body: { innerHTML: '' }, head: { innerHTML: '' } },
+  };
+  runStateGuardStep(plainRt);
+  assert.equal(plainRt.__MUTATOR_ACTIVE__, 0);
+  assert.equal(plainRt.__MUTATOR_HIT__, hitHook, 'baseline probing must keep __MUTATOR_HIT__ active');
+  assert.equal(plainRt.__MUTATOR_DIRTY__, false);
+
+  // Mutant run disables probing -> __MUTATOR_HIT__ is cleared automatically!
+  plainRt.__vitest_worker__.providedContext.__mutator_active__ = 3;
+  plainRt.__vitest_worker__.providedContext.__mutator_probing__ = false;
+  plainRt.window.existing = 'mutated';
+  delete plainRt.window.removable;
+  plainRt.window.leakedProp = 'bad';
+  plainRt.window[symLeak] = 'bad-sym';
+  plainRt.document.body.innerHTML = '<div>leaked</div>';
+  plainRt.document.head.innerHTML = '<style>bad</style>';
+  plainRt.localStorage.setItem('k', 'v');
+  plainRt.globalLeak = 999;
+
+  runStateGuardStep(plainRt);
+  assert.equal(plainRt.__MUTATOR_ACTIVE__, 3);
+  assert.equal(plainRt.__MUTATOR_HIT__, undefined, 'non-probing mutant run must clear __MUTATOR_HIT__');
+  assert.equal(plainRt.window.existing, 'initial');
+  assert.equal(plainRt.window.removable, 123);
+  assert.equal('leakedProp' in plainRt.window, false);
+  assert.equal(symLeak in plainRt.window, false);
+  assert.equal(plainRt.document.body.innerHTML, '');
+  assert.equal(plainRt.document.head.innerHTML, '');
+  assert.equal(storeData.size, 0);
+  assert.equal('globalLeak' in plainRt, false);
+  assert.equal(plainRt.__MUTATOR_DIRTY__, false);
+
+  Object.defineProperty(plainRt.window, 'stuck', { value: 1, configurable: false });
+  runStateGuardStep(plainRt);
+  assert.equal(plainRt.__MUTATOR_DIRTY__, true);
+
+  let setterCalls = 0;
+  let backingWindow = { base: true };
+  const setterRt = {
+    __vitest_worker__: { providedContext: { __mutator_active__: 0 } },
+    document: { body: { childNodes: [] }, documentElement: { childNodes: [] } },
+  };
+  Object.defineProperty(setterRt, 'window', {
+    get() { return backingWindow; },
+    set(v) { setterCalls += 1; backingWindow = { base: true, ...v }; },
+    configurable: true,
+    enumerable: true,
+  });
+  runStateGuardStep(setterRt);
+  setterRt.window.extra = 42;
+  setterRt.document.body.childNodes.push({ tag: 'div' });
+  runStateGuardStep(setterRt);
+  assert.equal(setterCalls, 1);
+  assert.equal('extra' in setterRt.window, false);
+  assert.equal(setterRt.document.body.childNodes.length, 0);
+
+  const invalidated = [];
+  const modMock = { id: 'mock:/repo/src/api.ts', importers: new Set(['/repo/src/comp.vue']) };
+  const modComp = { id: '/repo/src/comp.vue', importers: new Set(['/repo/src/comp.spec.ts', '/repo/node_modules/vue/index.js']) };
+  const modSpec = { id: '/repo/src/comp.spec.ts', importers: new Set() };
+  const modVue = { id: '/repo/node_modules/vue/index.js', importers: new Set() };
+  const modUnmocked = { id: '/repo/src/heavy-barrel.ts', importers: new Set() };
+  const idToModuleMap = new Map([
+    [modMock.id, modMock],
+    [modComp.id, modComp],
+    [modSpec.id, modSpec],
+    [modVue.id, modVue],
+    [modUnmocked.id, modUnmocked],
+  ]);
+  invalidateMockImporters({
+    evaluatedModules: {
+      idToModuleMap,
+      invalidateModule(m) { invalidated.push(m.id); },
+    },
+  });
+  assert.deepEqual(invalidated.sort(), ['/repo/src/comp.spec.ts', '/repo/src/comp.vue']);
+
+  const fn = new Function('globalThis', STATE_GUARD_SETUP_SOURCE);
+  const sandbox = { __vitest_worker__: { providedContext: { __mutator_active__: 5 } } };
+  fn(sandbox);
+  assert.equal(sandbox.__MUTATOR_ACTIVE__, 5);
+  assert.ok(sandbox.__MUTATOR_STATE_SNAP__);
+});
+
+test('Schemata mode reports driver_error, supports filter-only set_schemata_files, pruned_project_miss, and probe serializedConfig', async () => {
+  resetDriverState();
+  const readReplies = captureIpc();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vd_sch_synergy_'));
+  fs.writeFileSync(path.join(tmp, 'package.json'), '{"name":"sch-synergy","type":"module"}');
+  const vDir = path.join(tmp, 'node_modules', 'vitest');
+  fs.mkdirSync(vDir, { recursive: true });
+  fs.writeFileSync(path.join(vDir, 'package.json'), '{"name":"vitest","type":"module","exports":{"./node":"./index.mjs"}}');
+  fs.writeFileSync(
+    path.join(vDir, 'index.mjs'),
+    `let shouldCrash = false;
+     export const trace = { provided: [], setupSnapshots: [], filterQueries: [], invalidated: 0 };
+     export function __setCrash(v) { shouldCrash = v; }
+     export async function createVitest(_mode, _cli, viteOverrides) {
+       const cfgPlugin = (viteOverrides?.plugins || []).find((p) => p.name === 'mutator:schemata-config');
+       if (cfgPlugin?.config?.handler) {
+         const userCfg = {
+           root: process.cwd(),
+           test: {
+             projects: [
+               { test: { name: 'a', include: ['a.spec.ts'] } },
+               { test: { name: 'b', include: ['b.spec.ts'] } },
+             ],
+           },
+         };
+         cfgPlugin.config.handler(userCfg);
+       }
+       const proj = {
+         config: { setupFiles: ['base-setup.ts'] },
+         serializedConfig: { setupFiles: ['base-setup.ts'] },
+         provide(k, v) { trace.provided.push([k, v]); },
+         vite: {
+           moduleGraph: {
+             getModulesByFile: () => [{ id: 'x' }],
+             invalidateModule: () => { trace.invalidated += 1; },
+           },
+         },
+       };
+       return {
+         config: { root: process.cwd() },
+         projects: [proj],
+         provide(k, v) { trace.provided.push([k, v]); },
+         state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+         watcher: { changedTests: new Set(), invalidates: new Set() },
+         clearSpecificationsCache() {},
+         async getRelevantTestSpecifications(filters) {
+           trace.filterQueries.push([...(filters || [])]);
+           if ((filters || []).includes('b.spec.ts')) return [];
+           return [{ moduleId: 'a.spec.ts', project: proj }];
+         },
+         async runTestSpecifications() {
+           trace.setupSnapshots.push({
+             cfg: [...proj.config.setupFiles],
+             ser: [...proj.serializedConfig.setupFiles],
+           });
+           if (shouldCrash) throw new Error('worker_ipc_disconnected');
+           return {
+             testModules: [{
+               moduleId: 'a.spec.ts',
+               ok: () => true,
+               errors: () => [],
+               children: { allTests: () => [{ id: 't1', name: 't1', result: () => ({ state: 'passed' }) }] },
+             }],
+             unhandledErrors: [],
+           };
+         },
+         async close() {},
+       };
+     }`,
+  );
+  const vMod = await import(`file:///${path.join(vDir, 'index.mjs').replace(/\\/g, '/')}`);
+  const targetAbs = path.join(tmp, 'src', 'a.ts');
+  await handleInit({
+    id: 100,
+    cwd: tmp,
+    filters: ['a.spec.ts'],
+    schemata: {
+      isolate: true,
+      pruneProjects: true,
+      files: [{ targetFileRel: 'src/a.ts', targetFileAbs: targetAbs, schemataSource: 'export const x = 1;' }],
+    },
+  });
+
+  // Baseline probe updates BOTH project.config.setupFiles AND project.serializedConfig.setupFiles, then restores both!
+  await handleRun({ id: 101, activeMutantId: 0, probeSetupFile: '/tmp/probe.mjs', collectDiagnostics: true });
+  assert.equal(vMod.trace.setupSnapshots[0].cfg[0], '/tmp/probe.mjs');
+  assert.equal(vMod.trace.setupSnapshots[0].ser[0], '/tmp/probe.mjs');
+
+  // Filter-only set_schemata_files (files omitted) causes ZERO invalidations!
+  const invBefore = vMod.trace.invalidated;
+  await handleSetSchemataFiles({ id: 102, filters: ['a.spec.ts'] });
+  assert.equal(vMod.trace.invalidated, invBefore, 'filter-only set_schemata_files must not invalidate files');
+
+  // Retarget to filter belonging to pruned project returns pruned_project_miss!
+  await handleSetSchemataFiles({ id: 103, filters: ['b.spec.ts'] });
+
+  // Reset filters back to a.spec.ts and verify driver_error on exception
+  await handleSetSchemataFiles({
+    id: 104,
+    files: [{ targetFileRel: 'src/b.ts', targetFileAbs: path.join(tmp, 'src', 'b.ts'), schemataSource: 'export const y = 2;' }],
+    filters: ['a.spec.ts'],
+  });
+  vMod.__setCrash(true);
+  await handleRun({ id: 105, activeMutantId: 1 });
+  await handleSwitchIsolate({ id: 106 });
+
+  const byId = new Map(readReplies().map((r) => [r.id, r]));
+  assert.equal(byId.get(100).kind, 'ready');
+  assert.equal(byId.get(101).passed, true);
+  assert.equal(byId.get(102).kind, 'ready');
+  assert.equal(byId.get(103).kind, 'pruned_project_miss');
+  assert.equal(byId.get(104).kind, 'ready');
+  assert.equal(byId.get(105).ok, false);
+  assert.equal(byId.get(105).kind, 'driver_error');
+  assert.ok(byId.get(105).error.includes('worker_ipc_disconnected'));
+  assert.equal(byId.get(106).kind, 'ready');
 
   setIpcWriter();
   resetDriverState();

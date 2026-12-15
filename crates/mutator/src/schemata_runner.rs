@@ -1,0 +1,2390 @@
+//! Production zero-overlay in-memory Vitest Mutant Schemata execution engine.
+//!
+//! Integrates full P0 + P1 + P2 synergy:
+//! - Zero `target/mutation-workers` disk overlays via Vite's in-memory `transform` hook.
+//! - Alias-aware tiered `ImportGraph` escalation (`depth<=1` -> `depth<=2`, or `--full-graph`),
+//!   `PreserveOrderSequencer`, and baseline expression-level hit-probe per-test routing.
+//! - Cross-file persistent worker reuse (`ReusableSchemataPool` + `set_schemata_files`) and
+//!   shared multi-file batch Schemata compilation + baseline probe caching.
+//! - P0 safety guards: `TimeoutPolicy::validate_against_baseline` (`exit 2`), distinct `"timeout"`
+//!   status (`exit 3`, never `KILLED`), `total_tests == 0` guard, adaptive 1-worker skip, and
+//!   direct `node.exe` spawning without parallel W1 prewarm.
+//! - Hardened P2 safety guards: `isolate: false` + generic state guard + end-of-worker baseline
+//!   canary auto-fallback to `isolate: true`, plus non-kill isolated/subprocess retry on driver/IPC
+//!   errors.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use sha2::{Digest, Sha256};
+
+use crate::import_graph::{has_js_extension, importers_of};
+use crate::model::Site;
+use crate::overlay::{
+    FileExecutionRequest, PlanExecutionOutcome, SiteRunOutcome, WorkerOverlaySpec,
+    apply_site_bytes, create_workers_with_extras, delete_tree, mapped_cwd, outcome_from_command,
+    prepare_site_mutation, tail_lines,
+};
+use crate::path_util::{relative_posix, resolve_path};
+use crate::probe::{BatchProbeTarget, ProbePlan};
+use crate::routing::{CoverageRouter, SiteRoute};
+use crate::runner::{BaselineCache, BaselineKey, Command, Runner, SchemataMode, display_command};
+use crate::schemata::{SchemataPlan, SchemataSiteMode, compile_schemata_with_offset};
+use crate::vitest::{
+    FilterSource, RetargetOutcome, RouteSpec, RunScript, SchemataFileSpec, SchemataInit,
+    SpawnOutcome, SpecDiag, VitestConfig, VitestDriverError, VitestRunOutcome, VitestWorker,
+    WorkerSpawnSpec, ensure_probe_setup_in, write_run_script,
+};
+use crate::vitest_session::{
+    PoolKey, can_widen_filter, choose_effective_workers,
+};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = delete_tree(&self.0);
+    }
+}
+
+pub(crate) enum SchemataExecution {
+    Done(PlanExecutionOutcome),
+    Unavailable {
+        reason: String,
+        record_cwd_disable: bool,
+    },
+}
+
+pub(crate) struct SchemataPlanArgs<'a> {
+    pub req: &'a FileExecutionRequest<'a>,
+    pub config: &'a VitestConfig,
+    pub fallback: &'a Command,
+    pub unfiltered_fallback: &'a Command,
+    pub cwd: &'a Path,
+}
+
+pub(crate) struct SchemataResources<'a> {
+    pub pool: &'a mut Option<ReusableSchemataPool>,
+    pub tiers: &'a [VitestConfig],
+    pub batch_targets: &'a [BatchProbeTarget],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemataPoolKey {
+    base: PoolKey,
+    force_isolate: bool,
+}
+
+struct SchemataWorkerState {
+    worker: VitestWorker,
+    loaded_files_sig: Vec<String>,
+    loaded_filters: Vec<String>,
+    loaded_related: Option<String>,
+    isolate: bool,
+}
+
+#[derive(Clone)]
+struct CachedSchemataBatch {
+    seconds: f64,
+    diagnostics: Vec<SpecDiag>,
+    file_specs: Vec<SchemataFileSpec>,
+    plans_by_rel: HashMap<String, SchemataPlan>,
+    loaded_files_sig: Vec<String>,
+}
+
+/// Reusable persistent zero-overlay Vitest Schemata pool (lives across files in the same package).
+pub(crate) struct ReusableSchemataPool {
+    key: SchemataPoolKey,
+    scratch_dir: PathBuf,
+    driver_path: PathBuf,
+    probe_setup_path: Option<PathBuf>,
+    fs_cache_path: String,
+    workers: Vec<Option<SchemataWorkerState>>,
+    isolate_effective: bool,
+    boot_seconds: f64,
+    cached_batch_baselines: HashMap<BaselineKey, CachedSchemataBatch>,
+}
+
+impl std::fmt::Debug for ReusableSchemataPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReusableSchemataPool")
+            .field("scratch_dir", &self.scratch_dir)
+            .field("live_workers", &self.live_worker_count())
+            .field("isolate_effective", &self.isolate_effective)
+            .finish()
+    }
+}
+
+impl Drop for ReusableSchemataPool {
+    fn drop(&mut self) {
+        for slot in &mut self.workers {
+            if let Some(state) = slot.take() {
+                state.worker.close();
+            }
+        }
+        let _ = delete_tree(&self.scratch_dir);
+    }
+}
+
+impl ReusableSchemataPool {
+    fn create(root_resolved: &Path, key: SchemataPoolKey) -> std::io::Result<Self> {
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "mutator-schemata-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&scratch_dir)?;
+        let driver_path = match write_run_script(&scratch_dir, RunScript::Driver) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = delete_tree(&scratch_dir);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            isolate_effective: key.force_isolate,
+            key,
+            scratch_dir,
+            driver_path,
+            probe_setup_path: None,
+            fs_cache_path: schemata_fs_cache_path(root_resolved),
+            workers: vec![None],
+            boot_seconds: 0.0,
+            cached_batch_baselines: HashMap::new(),
+        })
+    }
+
+    fn live_worker_count(&self) -> usize {
+        self.workers.iter().filter(|w| w.is_some()).count()
+    }
+
+    fn ensure_slot_capacity(&mut self, count: usize) {
+        if self.workers.len() < count {
+            self.workers.resize_with(count, || None);
+        }
+    }
+
+    fn ensure_probe_setup(&mut self) -> std::io::Result<PathBuf> {
+        ensure_probe_setup_in(&self.scratch_dir, &mut self.probe_setup_path)
+    }
+
+    fn cache_root_for(&self, idx: usize) -> PathBuf {
+        self.scratch_dir.join(format!("cache-{idx}"))
+    }
+}
+
+struct CompiledSchemataBundle {
+    root_resolved: PathBuf,
+    relative: String,
+    target_abs_posix: String,
+    plan: SchemataPlan,
+    file_specs: Vec<SchemataFileSpec>,
+    loaded_files_sig: Vec<String>,
+    batch_plans: Option<HashMap<String, SchemataPlan>>,
+}
+
+struct SpawnSchemataSpec<'a> {
+    driver_path: &'a Path,
+    cache_root: &'a Path,
+    work_dir: &'a Path,
+    fs_cache_path: &'a str,
+    file_specs: &'a [SchemataFileSpec],
+    loaded_files_sig: &'a [String],
+    unfiltered_fallback: &'a Command,
+    boot_timeout: f64,
+    verbose: bool,
+    isolate: bool,
+    prune_projects: bool,
+}
+
+enum TierFailure {
+    BaselineFailed {
+        command_display: String,
+        output_tail: String,
+    },
+    TimeoutCapTooLow {
+        message: String,
+    },
+    Unavailable {
+        reason: String,
+        record_cwd_disable: bool,
+    },
+}
+
+struct TierBaselineReady {
+    worker0: SchemataWorkerState,
+    seconds: f64,
+    diagnostics: Vec<SpecDiag>,
+    active_config: VitestConfig,
+    active_fallback: Command,
+}
+
+type SiteItem<'a> = (usize, usize, &'a Site);
+type SiteQueue<'a> = VecDeque<SiteItem<'a>>;
+
+struct SharedTierCtx<'a, R> {
+    req: &'a FileExecutionRequest<'a>,
+    runner: &'a R,
+    bundle: &'a CompiledSchemataBundle,
+    driver_path: &'a Path,
+    fs_cache_path: &'a str,
+    cwd: &'a Path,
+    active_fallback: &'a Command,
+    unfiltered_fallback: &'a Command,
+    boot_timeout: f64,
+    mutant_timeout: f64,
+    isolate_effective: bool,
+    is_final_tier: bool,
+    router: &'a CoverageRouter,
+    outcomes: &'a Mutex<HashMap<String, String>>,
+    done_counter: &'a AtomicUsize,
+    canary_triggered_isolate: &'a AtomicBool,
+}
+
+struct SlotRuntime {
+    idx: usize,
+    worker: Option<SchemataWorkerState>,
+    cache_root: PathBuf,
+    cfg_local: VitestConfig,
+}
+
+struct KilledRecord<'a> {
+    orig_idx: usize,
+    site: &'a Site,
+    route: Option<Vec<RouteSpec>>,
+}
+
+struct SlotCanaryTrack<'a> {
+    killed_while_noiso: Vec<KilledRecord<'a>>,
+    executed_specs: HashSet<String>,
+    used_all_in_tier: bool,
+}
+
+fn schemata_fs_cache_path(root: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(root.to_string_lossy().as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    std::env::temp_dir()
+        .join(format!("mutator-vitest-fs-cache-{}", &hex[..12]))
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn ensure_schemata_pool<'a>(
+    slot: &'a mut Option<ReusableSchemataPool>,
+    root_resolved: &Path,
+    key: SchemataPoolKey,
+) -> std::io::Result<&'a mut ReusableSchemataPool> {
+    if !slot.as_ref().is_some_and(|p| p.key == key) {
+        *slot = None;
+        *slot = Some(ReusableSchemataPool::create(root_resolved, key)?);
+    }
+    Ok(slot.as_mut().expect("reusable schemata pool initialized"))
+}
+
+fn build_schemata_init(
+    fs_cache_path: &str,
+    files: &[SchemataFileSpec],
+    isolate: bool,
+    prune_projects: bool,
+) -> SchemataInit {
+    SchemataInit {
+        shared_vite_server: true,
+        prune_projects,
+        fs_module_cache: true,
+        fs_module_cache_path: Some(fs_cache_path.to_string()),
+        files: files.to_vec(),
+        isolate,
+        persistent_pool: !isolate,
+    }
+}
+
+fn sorted_file_sig(files: &[SchemataFileSpec]) -> Vec<String> {
+    let mut sig: Vec<String> = files.iter().map(|f| f.target_file_rel.clone()).collect();
+    sig.sort();
+    sig
+}
+
+fn try_compile_batch_bundle(
+    root_resolved: &Path,
+    relative: &str,
+    target_abs_posix: &str,
+    batch_targets: &[BatchProbeTarget],
+) -> Option<CompiledSchemataBundle> {
+    let mut plans_by_rel = HashMap::with_capacity(batch_targets.len());
+    let mut file_specs = Vec::with_capacity(batch_targets.len());
+    let mut next_offset = 0usize;
+    for target in batch_targets {
+        let src_str = std::str::from_utf8(&target.original).ok()?;
+        let plan = compile_schemata_with_offset(
+            src_str,
+            target.language,
+            &target.rel,
+            &target.selected,
+            next_offset,
+        )
+        .ok()?;
+        next_offset += target.selected.len();
+        let abs_posix = resolve_path(&root_resolved.join(&target.rel))
+            .to_string_lossy()
+            .replace('\\', "/");
+        file_specs.push(SchemataFileSpec {
+            target_file_rel: target.rel.clone(),
+            target_file_abs: abs_posix,
+            schemata_source: plan.transformed_source.clone(),
+        });
+        plans_by_rel.insert(target.rel.clone(), plan);
+    }
+    let current_plan = plans_by_rel.get(relative)?.clone();
+    let loaded_files_sig = sorted_file_sig(&file_specs);
+    Some(CompiledSchemataBundle {
+        root_resolved: root_resolved.to_path_buf(),
+        relative: relative.to_string(),
+        target_abs_posix: target_abs_posix.to_string(),
+        plan: current_plan,
+        file_specs,
+        loaded_files_sig,
+        batch_plans: Some(plans_by_rel),
+    })
+}
+
+fn compile_single_bundle(
+    req: &FileExecutionRequest<'_>,
+    root_resolved: &Path,
+    relative: &str,
+    target_abs_posix: &str,
+) -> Result<CompiledSchemataBundle, SchemataExecution> {
+    let source_str = std::str::from_utf8(req.original).map_err(|err| {
+        SchemataExecution::Done(PlanExecutionOutcome::OverlayError(std::io::Error::other(
+            format!("source is not UTF-8: {err}"),
+        )))
+    })?;
+    let plan = compile_schemata_with_offset(source_str, req.language, relative, req.selected, 0)
+        .map_err(|err| SchemataExecution::Unavailable {
+            reason: format!("schemata compile unsupported: {err}"),
+            record_cwd_disable: false,
+        })?;
+    let spec = SchemataFileSpec {
+        target_file_rel: relative.to_string(),
+        target_file_abs: target_abs_posix.to_string(),
+        schemata_source: plan.transformed_source.clone(),
+    };
+    let loaded_files_sig = vec![relative.to_string()];
+    Ok(CompiledSchemataBundle {
+        root_resolved: root_resolved.to_path_buf(),
+        relative: relative.to_string(),
+        target_abs_posix: target_abs_posix.to_string(),
+        plan,
+        file_specs: vec![spec],
+        loaded_files_sig,
+        batch_plans: None,
+    })
+}
+
+fn prepare_bundle(
+    req: &FileExecutionRequest<'_>,
+    pool: &ReusableSchemataPool,
+    first_tier: &VitestConfig,
+    cwd: &Path,
+    batch_targets: &[BatchProbeTarget],
+) -> Result<(CompiledSchemataBundle, Option<CachedSchemataBatch>), SchemataExecution> {
+    let root_resolved = resolve_path(req.root);
+    let Some(relative) = relative_posix(req.source, &root_resolved) else {
+        return Err(SchemataExecution::Done(PlanExecutionOutcome::OverlayError(
+            std::io::Error::other("source is outside project root"),
+        )));
+    };
+    let target_abs_posix = resolve_path(req.source)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let use_batch = first_tier.filter_source == FilterSource::Explicit
+        && batch_targets.len() > 1
+        && batch_targets.iter().any(|t| t.rel == relative);
+    if use_batch {
+        let bkey = (
+            first_tier.baseline_identity(),
+            cwd.to_string_lossy().into_owned(),
+        );
+        if let Some(cached) = pool.cached_batch_baselines.get(&bkey)
+            && let Some(plan) = cached.plans_by_rel.get(&relative)
+            && plan.site_plans.len() == req.selected.len()
+        {
+            let bundle = CompiledSchemataBundle {
+                root_resolved,
+                relative,
+                target_abs_posix,
+                plan: plan.clone(),
+                file_specs: cached.file_specs.clone(),
+                loaded_files_sig: cached.loaded_files_sig.clone(),
+                batch_plans: None,
+            };
+            return Ok((bundle, Some(cached.clone())));
+        }
+        if let Some(bundle) =
+            try_compile_batch_bundle(&root_resolved, &relative, &target_abs_posix, batch_targets)
+        {
+            return Ok((bundle, None));
+        }
+    }
+    let bundle = compile_single_bundle(req, &root_resolved, &relative, &target_abs_posix)?;
+    Ok((bundle, None))
+}
+
+fn probe_plan_from_schemata(plan: &SchemataPlan, remaining: &[(usize, &Site)]) -> ProbePlan {
+    let site_probe_ids: Vec<Option<usize>> = remaining
+        .iter()
+        .map(|&(orig_idx, _)| {
+            let sp = &plan.site_plans[orig_idx];
+            (sp.mode == SchemataSiteMode::Schematized).then_some(sp.site_index)
+        })
+        .collect();
+    let probe_count = site_probe_ids.iter().flatten().count();
+    ProbePlan {
+        instrumented: Vec::new(),
+        site_probe_ids,
+        probe_count,
+    }
+}
+
+fn widen_worker_state(
+    mut worker: VitestWorker,
+    spec: &SpawnSchemataSpec<'_>,
+    config: &mut VitestConfig,
+    fallback: &mut Command,
+) -> Result<SchemataWorkerState, VitestDriverError> {
+    if can_widen_filter(config.filter_source)
+        && worker.widen_to_unfiltered(spec.boot_timeout).is_ok()
+    {
+        config.test_filters.clear();
+        config.filter_source = FilterSource::Unfiltered;
+        config.related_source = None;
+        *fallback = spec.unfiltered_fallback.clone();
+        return Ok(SchemataWorkerState {
+            worker,
+            loaded_files_sig: spec.loaded_files_sig.to_vec(),
+            loaded_filters: Vec::new(),
+            loaded_related: None,
+            isolate: spec.isolate,
+        });
+    }
+    worker.close();
+    Err(VitestDriverError::InitFailed {
+        reason: "matched 0 specs in schemata worker".to_string(),
+        output_tail: String::new(),
+    })
+}
+
+fn spawn_schemata_worker(
+    spec: &SpawnSchemataSpec<'_>,
+    config: &mut VitestConfig,
+    fallback: &mut Command,
+) -> Result<(SchemataWorkerState, f64), VitestDriverError> {
+    let init = build_schemata_init(
+        spec.fs_cache_path,
+        spec.file_specs,
+        spec.isolate,
+        spec.prune_projects,
+    );
+    let started = Instant::now();
+    let outcome = VitestWorker::spawn_with_spec(&WorkerSpawnSpec {
+        driver_path: spec.driver_path,
+        worker_root: spec.cache_root,
+        work_dir: spec.work_dir,
+        config,
+        boot_timeout: spec.boot_timeout,
+        verbose: spec.verbose,
+        prune_projects: spec.prune_projects,
+        schemata: Some(&init),
+    })?;
+    let elapsed = started.elapsed().as_secs_f64();
+    match outcome {
+        SpawnOutcome::Ready(worker) => Ok((
+            SchemataWorkerState {
+                worker,
+                loaded_files_sig: spec.loaded_files_sig.to_vec(),
+                loaded_filters: config.test_filters.clone(),
+                loaded_related: config.related_source.clone(),
+                isolate: spec.isolate,
+            },
+            elapsed,
+        )),
+        SpawnOutcome::NoSpecs(worker) => {
+            widen_worker_state(worker, spec, config, fallback).map(|st| (st, elapsed))
+        }
+    }
+}
+
+fn align_worker_isolate(
+    mut state: SchemataWorkerState,
+    desired_isolate: bool,
+    boot_timeout: f64,
+) -> Option<SchemataWorkerState> {
+    if state.isolate == desired_isolate {
+        return Some(state);
+    }
+    if desired_isolate && state.worker.switch_isolate(boot_timeout).is_ok() {
+        state.isolate = true;
+        return Some(state);
+    }
+    state.worker.close();
+    None
+}
+
+fn retarget_existing_schemata(
+    mut state: SchemataWorkerState,
+    spec: &SpawnSchemataSpec<'_>,
+    config: &mut VitestConfig,
+    fallback: &mut Command,
+) -> Result<(SchemataWorkerState, Option<f64>), VitestDriverError> {
+    let files_match = state.loaded_files_sig == spec.loaded_files_sig;
+    let filters_match =
+        state.loaded_filters == config.test_filters && state.loaded_related == config.related_source;
+    if files_match && filters_match {
+        return Ok((state, None));
+    }
+    let files_arg = (!files_match).then_some(spec.file_specs);
+    let filters_arg = (!filters_match).then_some(config.test_filters.as_slice());
+    let related_arg = (!filters_match)
+        .then_some(config.related_source.as_deref())
+        .flatten();
+    match state
+        .worker
+        .set_schemata_files(files_arg, filters_arg, related_arg, spec.boot_timeout)
+    {
+        Ok(RetargetOutcome::Ready) => {
+            state.loaded_files_sig = spec.loaded_files_sig.to_vec();
+            state.loaded_filters = config.test_filters.clone();
+            state.loaded_related = config.related_source.clone();
+            Ok((state, None))
+        }
+        Ok(RetargetOutcome::NoSpecs) => {
+            widen_worker_state(state.worker, spec, config, fallback).map(|st| (st, None))
+        }
+        Ok(RetargetOutcome::PrunedProjectMiss) => {
+            state.worker.close();
+            let unpruned = SpawnSchemataSpec {
+                prune_projects: false,
+                ..*spec
+            };
+            spawn_schemata_worker(&unpruned, config, fallback).map(|(st, s)| (st, Some(s)))
+        }
+        Err(_) => {
+            state.worker.close();
+            spawn_schemata_worker(spec, config, fallback).map(|(st, s)| (st, Some(s)))
+        }
+    }
+}
+
+fn acquire_schemata_worker(
+    existing: Option<SchemataWorkerState>,
+    spec: &SpawnSchemataSpec<'_>,
+    config: &mut VitestConfig,
+    fallback: &mut Command,
+) -> Result<(SchemataWorkerState, Option<f64>), VitestDriverError> {
+    if let Some(state) = existing
+        && let Some(aligned) = align_worker_isolate(state, spec.isolate, spec.boot_timeout)
+    {
+        return retarget_existing_schemata(aligned, spec, config, fallback);
+    }
+    spawn_schemata_worker(spec, config, fallback).map(|(st, s)| (st, Some(s)))
+}
+
+fn is_valid_passing_baseline(
+    res: &Result<VitestRunOutcome, VitestDriverError>,
+    pass_with_no_tests: bool,
+) -> bool {
+    matches!(
+        res,
+        Ok(VitestRunOutcome::Completed {
+            passed: true,
+            total_tests,
+            ..
+        }) if *total_tests > 0 || pass_with_no_tests
+    )
+}
+
+fn classify_baseline_outcome(
+    worker0: SchemataWorkerState,
+    res: Result<VitestRunOutcome, VitestDriverError>,
+    active_config: VitestConfig,
+    active_fallback: Command,
+    bkey: BaselineKey,
+    baselines: &mut BaselineCache,
+) -> Result<TierBaselineReady, TierFailure> {
+    match res {
+        Ok(VitestRunOutcome::Completed {
+            passed: true,
+            total_tests: 0,
+            ..
+        }) if !active_config.pass_with_no_tests => {
+            worker0.worker.close();
+            Err(TierFailure::Unavailable {
+                reason: "Vitest schemata baseline executed 0 tests".into(),
+                record_cwd_disable: false,
+            })
+        }
+        Ok(VitestRunOutcome::Completed {
+            passed: true,
+            seconds,
+            spec_diagnostics,
+            ..
+        }) => {
+            baselines.insert(bkey, (true, seconds, String::new()));
+            Ok(TierBaselineReady {
+                worker0,
+                seconds,
+                diagnostics: spec_diagnostics,
+                active_config,
+                active_fallback,
+            })
+        }
+        Ok(VitestRunOutcome::Completed {
+            failed_tests,
+            seconds,
+            output_tail,
+            ..
+        }) => {
+            worker0.worker.close();
+            if failed_tests > 0 {
+                baselines.insert(bkey, (false, seconds, output_tail.clone()));
+                Err(TierFailure::BaselineFailed {
+                    command_display: display_command(&active_fallback),
+                    output_tail,
+                })
+            } else {
+                let reason = if output_tail.is_empty() {
+                    "Vitest schemata baseline crashed with 0 test failures".into()
+                } else {
+                    tail_lines(&output_tail, 3)
+                };
+                Err(TierFailure::Unavailable {
+                    reason,
+                    record_cwd_disable: false,
+                })
+            }
+        }
+        Ok(VitestRunOutcome::TimedOut { seconds }) => {
+            worker0.worker.close();
+            Err(TierFailure::Unavailable {
+                reason: format!("Vitest schemata baseline timed out after {seconds:.1}s"),
+                record_cwd_disable: false,
+            })
+        }
+        Err(err) => {
+            worker0.worker.close();
+            Err(TierFailure::Unavailable {
+                reason: err.to_string(),
+                record_cwd_disable: false,
+            })
+        }
+    }
+}
+
+struct TierBaselineInput<'a> {
+    args: &'a SchemataPlanArgs<'a>,
+    bundle: &'a CompiledSchemataBundle,
+    tier_cfg: &'a VitestConfig,
+    boot_timeout: f64,
+    verbose: bool,
+    cached_batch: Option<&'a CachedSchemataBatch>,
+}
+
+fn run_tier_baseline(
+    pool: &mut ReusableSchemataPool,
+    input: &TierBaselineInput<'_>,
+    baselines: &mut BaselineCache,
+) -> Result<TierBaselineReady, TierFailure> {
+    let mut active_config = input.tier_cfg.clone();
+    let mut active_fallback = input.args.fallback.clone();
+    let cache_root_0 = pool.cache_root_for(0);
+    let spec = SpawnSchemataSpec {
+        driver_path: &pool.driver_path,
+        cache_root: &cache_root_0,
+        work_dir: input.args.cwd,
+        fs_cache_path: &pool.fs_cache_path,
+        file_specs: &input.bundle.file_specs,
+        loaded_files_sig: &input.bundle.loaded_files_sig,
+        unfiltered_fallback: input.args.unfiltered_fallback,
+        boot_timeout: input.boot_timeout,
+        verbose: input.verbose,
+        isolate: pool.isolate_effective,
+        prune_projects: true,
+    };
+    let existing = pool.workers[0].take();
+    let (mut worker0, booted) =
+        acquire_schemata_worker(existing, &spec, &mut active_config, &mut active_fallback)
+            .map_err(|err| TierFailure::Unavailable {
+                reason: err.to_string(),
+                record_cwd_disable: matches!(err, VitestDriverError::SpawnFailed(_)),
+            })?;
+    if let Some(secs) = booted {
+        pool.boot_seconds = secs;
+    }
+
+    if let Some(cached) = input.cached_batch {
+        return Ok(TierBaselineReady {
+            worker0,
+            seconds: cached.seconds,
+            diagnostics: cached.diagnostics.clone(),
+            active_config,
+            active_fallback,
+        });
+    }
+
+    let probe_setup = pool.ensure_probe_setup().ok();
+    let mut res = worker0
+        .worker
+        .run_schemata_baseline_probed(None, probe_setup.as_deref(), None);
+    if !pool.isolate_effective
+        && !is_valid_passing_baseline(&res, active_config.pass_with_no_tests)
+    {
+        eprintln!(
+            "[mutator] WARN: isolate:false schemata baseline failed on {}; falling back to isolate: true",
+            input.args.req.file_key
+        );
+        if worker0.worker.switch_isolate(input.boot_timeout).is_ok() {
+            worker0.isolate = true;
+            pool.isolate_effective = true;
+            res = worker0
+                .worker
+                .run_schemata_baseline_probed(None, probe_setup.as_deref(), None);
+        }
+    }
+    let bkey = (
+        active_config.baseline_identity(),
+        input.args.cwd.to_string_lossy().into_owned(),
+    );
+    let ready = classify_baseline_outcome(
+        worker0,
+        res,
+        active_config,
+        active_fallback,
+        bkey.clone(),
+        baselines,
+    )?;
+    if let Some(batch_plans) = &input.bundle.batch_plans {
+        pool.cached_batch_baselines.insert(
+            bkey,
+            CachedSchemataBatch {
+                seconds: ready.seconds,
+                diagnostics: ready.diagnostics.clone(),
+                file_specs: input.bundle.file_specs.clone(),
+                plans_by_rel: batch_plans.clone(),
+                loaded_files_sig: input.bundle.loaded_files_sig.clone(),
+            },
+        );
+    }
+    Ok(ready)
+}
+
+fn build_fallback_patch(req: &FileExecutionRequest<'_>, site: &Site) -> Result<String, String> {
+    let bytes = apply_site_bytes(req.original, site.start, site.end, &site.mutant)?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+fn outcome_from_vitest(
+    outcome: VitestRunOutcome,
+    router: &CoverageRouter,
+) -> (Option<SiteRunOutcome>, bool) {
+    match outcome {
+        VitestRunOutcome::Completed {
+            passed: true,
+            dirty: false,
+            seconds,
+            ..
+        } => (
+            Some(SiteRunOutcome {
+                status: "survived".to_string(),
+                label: "SURVIVED",
+                seconds,
+            }),
+            false,
+        ),
+        VitestRunOutcome::Completed {
+            passed: false,
+            dirty: false,
+            seconds,
+            failing_spec_rel,
+            ..
+        } => {
+            if let Some(spec) = failing_spec_rel {
+                router.record_killer(&spec);
+            }
+            (
+                Some(SiteRunOutcome {
+                    status: "killed".to_string(),
+                    label: "KILLED",
+                    seconds,
+                }),
+                false,
+            )
+        }
+        VitestRunOutcome::TimedOut { seconds } => (
+            Some(SiteRunOutcome {
+                status: "timeout".to_string(),
+                label: "TIMEOUT",
+                seconds,
+            }),
+            true,
+        ),
+        VitestRunOutcome::Completed { dirty: true, .. } => (None, true),
+    }
+}
+
+fn survived_fallback_outcome() -> SiteRunOutcome {
+    SiteRunOutcome {
+        status: "survived".to_string(),
+        label: "SURVIVED",
+        seconds: 0.0,
+    }
+}
+
+fn resolve_subprocess_importers(
+    req: &FileExecutionRequest<'_>,
+    bundle: &CompiledSchemataBundle,
+) -> HashSet<String> {
+    if !req.importers.is_empty() || !has_js_extension(Path::new(&bundle.relative)) {
+        return req.importers.clone();
+    }
+    importers_of(&bundle.root_resolved, &bundle.relative)
+}
+
+fn run_single_site_subprocess<R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    site: &Site,
+    config_file: Option<&str>,
+) -> SiteRunOutcome {
+    let temp_base = std::env::temp_dir().join(format!(
+        "mutator-subproc-fallback-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _guard = TempDirGuard(temp_base.clone());
+    if std::fs::create_dir_all(&temp_base).is_err() {
+        return survived_fallback_outcome();
+    }
+    let importers = resolve_subprocess_importers(ctx.req, ctx.bundle);
+    let spec = WorkerOverlaySpec {
+        base: &temp_base,
+        root_resolved: &ctx.bundle.root_resolved,
+        relative: &ctx.bundle.relative,
+        original: ctx.req.original,
+        count: 1,
+        importers: &importers,
+        cwd: ctx.cwd,
+        extra_config: config_file,
+    };
+    let Ok(dirs) = create_workers_with_extras(&spec) else {
+        return survived_fallback_outcome();
+    };
+    if prepare_site_mutation(
+        &dirs[0],
+        site,
+        &ctx.bundle.relative,
+        ctx.req.file_key,
+        ctx.req.original,
+    )
+    .is_none()
+    {
+        return survived_fallback_outcome();
+    }
+    let work_dir = mapped_cwd(&dirs[0], &ctx.bundle.root_resolved, ctx.cwd);
+    let res = ctx
+        .runner
+        .run(ctx.active_fallback, &work_dir, Some(ctx.mutant_timeout));
+    outcome_from_command(res.seconds, res.timed_out, res.code)
+}
+
+fn run_on_worker(
+    worker: &mut VitestWorker,
+    bundle: &CompiledSchemataBundle,
+    active_id: usize,
+    fallback_patch: Option<&str>,
+    timeout: f64,
+    route_specs: Option<&[RouteSpec]>,
+) -> Result<VitestRunOutcome, VitestDriverError> {
+    let (fb_rel, fb_abs) = if fallback_patch.is_some() {
+        (
+            Some(bundle.relative.as_str()),
+            Some(bundle.target_abs_posix.as_str()),
+        )
+    } else {
+        (None, None)
+    };
+    worker.run_schemata_mutant_routed(
+        active_id,
+        fb_rel,
+        fb_abs,
+        fallback_patch,
+        timeout,
+        route_specs,
+    )
+}
+
+fn ensure_slot_worker<R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    isolate: bool,
+) -> Result<(), VitestDriverError> {
+    let mut fb_copy = ctx.active_fallback.clone();
+    let spec = SpawnSchemataSpec {
+        driver_path: ctx.driver_path,
+        cache_root: &slot.cache_root,
+        work_dir: ctx.cwd,
+        fs_cache_path: ctx.fs_cache_path,
+        file_specs: &ctx.bundle.file_specs,
+        loaded_files_sig: &ctx.bundle.loaded_files_sig,
+        unfiltered_fallback: ctx.unfiltered_fallback,
+        boot_timeout: ctx.boot_timeout,
+        verbose: ctx.runner.is_verbose(),
+        isolate,
+        prune_projects: true,
+    };
+    let existing = slot.worker.take();
+    let (ready, _) = acquire_schemata_worker(existing, &spec, &mut slot.cfg_local, &mut fb_copy)?;
+    slot.worker = Some(ready);
+    Ok(())
+}
+
+fn retry_driver_error_safely<R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    site: &Site,
+    active_id: usize,
+    fallback_patch: Option<&str>,
+    route_specs: Option<&[RouteSpec]>,
+) -> SiteRunOutcome {
+    let mut fb_copy = ctx.active_fallback.clone();
+    let spec = SpawnSchemataSpec {
+        driver_path: ctx.driver_path,
+        cache_root: &slot.cache_root,
+        work_dir: ctx.cwd,
+        fs_cache_path: ctx.fs_cache_path,
+        file_specs: &ctx.bundle.file_specs,
+        loaded_files_sig: &ctx.bundle.loaded_files_sig,
+        unfiltered_fallback: ctx.unfiltered_fallback,
+        boot_timeout: ctx.boot_timeout,
+        verbose: ctx.runner.is_verbose(),
+        isolate: true,
+        prune_projects: true,
+    };
+    if let Ok((mut fresh, _)) = spawn_schemata_worker(&spec, &mut slot.cfg_local, &mut fb_copy) {
+        let retry_res = run_on_worker(
+            &mut fresh.worker,
+            ctx.bundle,
+            active_id,
+            fallback_patch,
+            ctx.mutant_timeout,
+            route_specs,
+        );
+        fresh.worker.close();
+        if let Ok(v_out) = retry_res
+            && let (Some(outcome), _) = outcome_from_vitest(v_out, ctx.router)
+        {
+            return outcome;
+        }
+    }
+    eprintln!(
+        "[mutator] WARN: driver/IPC error on {}:{} {}; falling back to subprocess",
+        ctx.req.file_key,
+        site.line,
+        site.description()
+    );
+    run_single_site_subprocess(ctx, site, slot.cfg_local.config_file.as_deref())
+}
+
+fn record_final_outcome<R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    site: &Site,
+    outcome: SiteRunOutcome,
+) {
+    let done = ctx.done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "[mutator] [{done}/{}] {:<8} {}:{} {} ({:.2}s)",
+        ctx.req.selected.len(),
+        outcome.label,
+        ctx.req.file_key,
+        site.line,
+        site.description(),
+        outcome.seconds
+    );
+    if let Some(cp) = ctx.req.checkpoint {
+        cp.record_outcome(&site.mutation_id, &outcome.status);
+    }
+    ctx.outcomes
+        .lock()
+        .expect("outcomes lock")
+        .insert(site.mutation_id.clone(), outcome.status);
+}
+
+fn resolve_site_execution_input(
+    req: &FileExecutionRequest<'_>,
+    plan: &SchemataPlan,
+    orig_idx: usize,
+    site: &Site,
+) -> Result<(usize, Option<String>), String> {
+    let sp = &plan.site_plans[orig_idx];
+    match sp.mode {
+        SchemataSiteMode::Schematized => Ok((sp.site_index, None)),
+        SchemataSiteMode::FallbackInMemory => {
+            build_fallback_patch(req, site).map(|patched| (0, Some(patched)))
+        }
+    }
+}
+
+fn execute_site_on_slot<R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    orig_idx: usize,
+    site: &Site,
+    route_specs: Option<&[RouteSpec]>,
+) -> SiteRunOutcome {
+    let Ok((active_id, fallback_patch)) =
+        resolve_site_execution_input(ctx.req, &ctx.bundle.plan, orig_idx, site)
+    else {
+        return survived_fallback_outcome();
+    };
+    if ensure_slot_worker(ctx, slot, ctx.isolate_effective).is_err() {
+        return retry_driver_error_safely(
+            ctx,
+            slot,
+            site,
+            active_id,
+            fallback_patch.as_deref(),
+            route_specs,
+        );
+    }
+    let run_res = run_on_worker(
+        &mut slot.worker.as_mut().expect("worker present").worker,
+        ctx.bundle,
+        active_id,
+        fallback_patch.as_deref(),
+        ctx.mutant_timeout,
+        route_specs,
+    );
+    match run_res {
+        Ok(v_out) => {
+            let (maybe_out, dirty) = outcome_from_vitest(v_out, ctx.router);
+            if dirty && let Some(old) = slot.worker.take() {
+                old.worker.close();
+            }
+            match maybe_out {
+                Some(out) => out,
+                None => retry_driver_error_safely(
+                    ctx,
+                    slot,
+                    site,
+                    active_id,
+                    fallback_patch.as_deref(),
+                    route_specs,
+                ),
+            }
+        }
+        Err(_) => {
+            if let Some(old) = slot.worker.take() {
+                old.worker.close();
+            }
+            retry_driver_error_safely(
+                ctx,
+                slot,
+                site,
+                active_id,
+                fallback_patch.as_deref(),
+                route_specs,
+            )
+        }
+    }
+}
+
+fn ensure_isolated_slot<R: Runner>(ctx: &SharedTierCtx<'_, R>, slot: &mut SlotRuntime) {
+    if let Some(state) = slot.worker.as_mut()
+        && state.worker.switch_isolate(ctx.boot_timeout).is_ok()
+    {
+        state.isolate = true;
+        return;
+    }
+    if let Some(old) = slot.worker.take() {
+        old.worker.close();
+    }
+    let _ = ensure_slot_worker(ctx, slot, true);
+}
+
+fn recheck_site_isolated<R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    record: &KilledRecord<'_>,
+) -> String {
+    let sp = &ctx.bundle.plan.site_plans[record.orig_idx];
+    let recheck = slot.worker.as_mut().and_then(|iso| {
+        run_on_worker(
+            &mut iso.worker,
+            ctx.bundle,
+            sp.site_index,
+            None,
+            ctx.mutant_timeout,
+            record.route.as_deref(),
+        )
+        .ok()
+    });
+    match recheck {
+        Some(VitestRunOutcome::Completed {
+            passed: true,
+            dirty: false,
+            ..
+        }) => "survived".to_string(),
+        Some(VitestRunOutcome::Completed {
+            passed: false,
+            dirty: false,
+            ..
+        }) => "killed".to_string(),
+        Some(VitestRunOutcome::TimedOut { .. }) => {
+            slot.worker = None;
+            "timeout".to_string()
+        }
+        _ => run_single_site_subprocess(ctx, record.site, slot.cfg_local.config_file.as_deref())
+            .status,
+    }
+}
+
+fn build_canary_routes(track: &SlotCanaryTrack<'_>) -> Option<Vec<RouteSpec>> {
+    if track.used_all_in_tier || track.executed_specs.is_empty() {
+        return None;
+    }
+    let mut specs: Vec<String> = track.executed_specs.iter().cloned().collect();
+    specs.sort();
+    Some(
+        specs
+            .into_iter()
+            .map(|rel_path| RouteSpec {
+                rel_path,
+                test_ids: Vec::new(),
+            })
+            .collect(),
+    )
+}
+
+fn apply_canary_recheck_status<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    record: &KilledRecord<'s>,
+    status: &str,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    if status == "killed" {
+        return;
+    }
+    if status == "survived" && !ctx.is_final_tier {
+        ctx.done_counter.fetch_sub(1, Ordering::Relaxed);
+        ctx.outcomes
+            .lock()
+            .expect("outcomes lock")
+            .remove(&record.site.mutation_id);
+        survivors
+            .lock()
+            .expect("survivors lock")
+            .push((record.orig_idx, record.site));
+        return;
+    }
+    if let Some(cp) = ctx.req.checkpoint {
+        cp.record_outcome(&record.site.mutation_id, status);
+    }
+    ctx.outcomes
+        .lock()
+        .expect("outcomes lock")
+        .insert(record.site.mutation_id.clone(), status.to_string());
+}
+
+fn verify_canary_and_recheck<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    track: &SlotCanaryTrack<'s>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    if ctx.isolate_effective || track.killed_while_noiso.is_empty() {
+        return;
+    }
+    let Some(state) = slot.worker.as_mut() else {
+        return;
+    };
+    let canary_routes = build_canary_routes(track);
+    let canary = state.worker.run_schemata_baseline_probed(
+        Some(ctx.mutant_timeout),
+        None,
+        canary_routes.as_deref(),
+    );
+    if matches!(canary, Ok(VitestRunOutcome::Completed { passed: true, .. })) {
+        return;
+    }
+    ctx.canary_triggered_isolate.store(true, Ordering::Relaxed);
+    eprintln!(
+        "[mutator] WARN: canary baseline failed in isolate:false on {}; re-verifying {} killed sites with isolate: true",
+        ctx.req.file_key,
+        track.killed_while_noiso.len()
+    );
+    ensure_isolated_slot(ctx, slot);
+    for record in &track.killed_while_noiso {
+        let status = recheck_site_isolated(ctx, slot, record);
+        apply_canary_recheck_status(ctx, record, &status, survivors);
+    }
+}
+
+fn record_route_for_canary(track: &mut SlotCanaryTrack<'_>, route: &Option<Vec<RouteSpec>>) {
+    match route {
+        None => track.used_all_in_tier = true,
+        Some(specs) => {
+            for r in specs {
+                track.executed_specs.insert(r.rel_path.clone());
+            }
+        }
+    }
+}
+
+fn finish_site_outcome<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    orig_idx: usize,
+    site: &'s Site,
+    outcome: SiteRunOutcome,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    if outcome.status == "killed" || outcome.status == "timeout" || ctx.is_final_tier {
+        record_final_outcome(ctx, site, outcome);
+    } else {
+        survivors.lock().expect("survivors lock").push((orig_idx, site));
+    }
+}
+
+fn worker_needs_prepare(slot: &SlotRuntime, bundle: &CompiledSchemataBundle, isolate: bool) -> bool {
+    let Some(state) = slot.worker.as_ref() else {
+        return true;
+    };
+    state.isolate != isolate
+        || state.loaded_files_sig != bundle.loaded_files_sig
+        || state.loaded_filters != slot.cfg_local.test_filters
+        || state.loaded_related != slot.cfg_local.related_source
+}
+
+fn run_one_schematized_site<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    item: SiteItem<'s>,
+    track: &mut SlotCanaryTrack<'s>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    let (local_idx, orig_idx, site) = item;
+    if ctx.runner.is_verbose() {
+        eprintln!("{}:{} {}", ctx.req.file_key, site.line, site.description());
+    }
+    let route = match ctx.router.route_for_site(local_idx) {
+        SiteRoute::NotCoveredInTier => {
+            finish_site_outcome(ctx, orig_idx, site, survived_fallback_outcome(), survivors);
+            return;
+        }
+        SiteRoute::AllInTier => None,
+        SiteRoute::Scoped(routes) => Some(routes),
+    };
+    record_route_for_canary(track, &route);
+    let outcome = execute_site_on_slot(ctx, slot, orig_idx, site, route.as_deref());
+    if !ctx.isolate_effective && outcome.status == "killed" {
+        track.killed_while_noiso.push(KilledRecord {
+            orig_idx,
+            site,
+            route,
+        });
+    }
+    finish_site_outcome(ctx, orig_idx, site, outcome, survivors);
+}
+
+fn process_schematized_queue<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    sch_queue: &Mutex<SiteQueue<'s>>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) -> SlotCanaryTrack<'s> {
+    let mut track = SlotCanaryTrack {
+        killed_while_noiso: Vec::new(),
+        executed_specs: HashSet::new(),
+        used_all_in_tier: false,
+    };
+    loop {
+        if sch_queue.lock().expect("schemata queue lock").is_empty() {
+            break;
+        }
+        // Ensure W1+ is booted/retargeted BEFORE popping so slow boot never stalls the final site.
+        if worker_needs_prepare(slot, ctx.bundle, ctx.isolate_effective) {
+            let _ = ensure_slot_worker(ctx, slot, ctx.isolate_effective);
+        }
+        let Some(item) = sch_queue.lock().expect("schemata queue lock").pop_front() else {
+            break;
+        };
+        run_one_schematized_site(ctx, slot, item, &mut track, survivors);
+    }
+    track
+}
+
+fn process_fallback_queue<'s, R: Runner>(
+    ctx: &SharedTierCtx<'_, R>,
+    slot: &mut SlotRuntime,
+    fb_queue: &Mutex<SiteQueue<'s>>,
+    survivors: &Mutex<Vec<(usize, &'s Site)>>,
+) {
+    while let Some((local_idx, orig_idx, site)) =
+        fb_queue.lock().expect("fallback queue lock").pop_front()
+    {
+        if ctx.runner.is_verbose() {
+            eprintln!("{}:{} {}", ctx.req.file_key, site.line, site.description());
+        }
+        let route = match ctx.router.route_for_site(local_idx) {
+            SiteRoute::Scoped(routes) => Some(routes),
+            SiteRoute::AllInTier | SiteRoute::NotCoveredInTier => None,
+        };
+        let outcome = execute_site_on_slot(ctx, slot, orig_idx, site, route.as_deref());
+        finish_site_outcome(ctx, orig_idx, site, outcome, survivors);
+    }
+}
+
+fn build_partitioned_queues<'a>(
+    remaining: &[(usize, &'a Site)],
+    plan: &SchemataPlan,
+) -> (SiteQueue<'a>, SiteQueue<'a>) {
+    let mut schematized = VecDeque::new();
+    let mut fallbacks = VecDeque::new();
+    for (local_idx, &(orig_idx, site)) in remaining.iter().enumerate() {
+        match plan.site_plans[orig_idx].mode {
+            SchemataSiteMode::Schematized => schematized.push_back((local_idx, orig_idx, site)),
+            SchemataSiteMode::FallbackInMemory => fallbacks.push_back((local_idx, orig_idx, site)),
+        }
+    }
+    (schematized, fallbacks)
+}
+
+fn build_slot_runtimes(
+    pool: &mut ReusableSchemataPool,
+    worker0: SchemataWorkerState,
+    effective_workers: usize,
+    active_config: &VitestConfig,
+) -> Vec<SlotRuntime> {
+    pool.ensure_slot_capacity(effective_workers);
+    let mut slots = Vec::with_capacity(effective_workers);
+    let mut w0 = Some(worker0);
+    for idx in 0..effective_workers {
+        let worker = if idx == 0 {
+            w0.take()
+        } else {
+            pool.workers[idx].take()
+        };
+        slots.push(SlotRuntime {
+            idx,
+            worker,
+            cache_root: pool.cache_root_for(idx),
+            cfg_local: active_config.clone(),
+        });
+    }
+    slots
+}
+
+fn run_tier_workers<'s, R: Runner + Sync>(
+    ctx: &SharedTierCtx<'_, R>,
+    slots: &mut [SlotRuntime],
+    remaining: &[(usize, &'s Site)],
+) -> Vec<(usize, &'s Site)> {
+    let (sch_items, fb_items) = build_partitioned_queues(remaining, &ctx.bundle.plan);
+    let sch_queue = Mutex::new(sch_items);
+    let fb_queue = Mutex::new(fb_items);
+    let survivors: Mutex<Vec<(usize, &'s Site)>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for slot in slots.iter_mut() {
+            let sch_ref = &sch_queue;
+            let fb_ref = &fb_queue;
+            let surv_ref = &survivors;
+            scope.spawn(move || {
+                let track = process_schematized_queue(ctx, slot, sch_ref, surv_ref);
+                // Run canary BEFORE fallback sites recycle the persistent worker thread.
+                verify_canary_and_recheck(ctx, slot, &track, surv_ref);
+                process_fallback_queue(ctx, slot, fb_ref, surv_ref);
+            });
+        }
+    });
+
+    let mut next_rem = survivors.into_inner().expect("survivors unwrap");
+    next_rem.sort_by_key(|(orig_idx, _)| *orig_idx);
+    next_rem
+}
+
+fn return_schemata_slots(pool: &mut ReusableSchemataPool, slots: Vec<SlotRuntime>) {
+    for slot in slots {
+        if let Some(worker) = slot.worker {
+            pool.workers[slot.idx] = Some(worker);
+        }
+    }
+}
+
+struct TierExecState<'a, R> {
+    args: &'a SchemataPlanArgs<'a>,
+    bundle: &'a CompiledSchemataBundle,
+    runner: &'a R,
+    boot_timeout: f64,
+    outcomes: &'a Mutex<HashMap<String, String>>,
+    done_counter: &'a AtomicUsize,
+}
+
+struct SchemataTierStep<'a> {
+    idx: usize,
+    is_final: bool,
+    config: &'a VitestConfig,
+    cached_batch: Option<&'a CachedSchemataBatch>,
+}
+
+fn execute_schemata_tier<'s, R: Runner + Sync>(
+    pool: &mut ReusableSchemataPool,
+    step: &SchemataTierStep<'_>,
+    remaining: &[(usize, &'s Site)],
+    state: &TierExecState<'_, R>,
+    baselines: &mut BaselineCache,
+) -> Result<Vec<(usize, &'s Site)>, TierFailure> {
+    let base_input = TierBaselineInput {
+        args: state.args,
+        bundle: state.bundle,
+        tier_cfg: step.config,
+        boot_timeout: state.boot_timeout,
+        verbose: state.runner.is_verbose(),
+        cached_batch: (step.idx == 0).then_some(step.cached_batch).flatten(),
+    };
+    let ready = run_tier_baseline(pool, &base_input, baselines)?;
+
+    let mutant_timeout = match state
+        .args
+        .req
+        .timeout_policy
+        .validate_against_baseline(ready.seconds)
+    {
+        Ok(t) => t,
+        Err(message) => {
+            pool.workers[0] = Some(ready.worker0);
+            return Err(TierFailure::TimeoutCapTooLow { message });
+        }
+    };
+
+    let probe_plan = probe_plan_from_schemata(&state.bundle.plan, remaining);
+    let router = CoverageRouter::build(Some(&probe_plan), &ready.diagnostics);
+    let warm_total = 1 + (1..pool.workers.len())
+        .filter(|&i| pool.workers[i].is_some())
+        .count();
+    let effective_workers = choose_effective_workers(
+        remaining.len(),
+        state.args.req.max_workers,
+        warm_total,
+        ready.seconds,
+        pool.boot_seconds,
+    );
+
+    if step.idx == 0 {
+        eprintln!(
+            "[mutator] START {} ({} sites [schematized={}, fallback={}], {} workers, baseline {:.2}s, vitest-schemata, isolate={})",
+            state.args.req.file_key,
+            state.args.req.selected.len(),
+            state.bundle.plan.schematized_count,
+            state.bundle.plan.fallback_count,
+            effective_workers,
+            ready.seconds,
+            pool.isolate_effective
+        );
+    }
+
+    let canary_triggered = AtomicBool::new(false);
+    let mut slots = build_slot_runtimes(pool, ready.worker0, effective_workers, &ready.active_config);
+    let shared_ctx = SharedTierCtx {
+        req: state.args.req,
+        runner: state.runner,
+        bundle: state.bundle,
+        driver_path: &pool.driver_path,
+        fs_cache_path: &pool.fs_cache_path,
+        cwd: state.args.cwd,
+        active_fallback: &ready.active_fallback,
+        unfiltered_fallback: state.args.unfiltered_fallback,
+        boot_timeout: state.boot_timeout,
+        mutant_timeout,
+        isolate_effective: pool.isolate_effective,
+        is_final_tier: step.is_final,
+        router: &router,
+        outcomes: state.outcomes,
+        done_counter: state.done_counter,
+        canary_triggered_isolate: &canary_triggered,
+    };
+    let next_remaining = run_tier_workers(&shared_ctx, &mut slots, remaining);
+    if canary_triggered.load(Ordering::Relaxed) {
+        pool.isolate_effective = true;
+    }
+    return_schemata_slots(pool, slots);
+    Ok(next_remaining)
+}
+
+fn log_schemata_done(file_key: &str, final_outcomes: &HashMap<String, String>, elapsed: f64) {
+    let killed = final_outcomes.values().filter(|s| s.as_str() == "killed").count();
+    let survived = final_outcomes
+        .values()
+        .filter(|s| s.as_str() == "survived")
+        .count();
+    let timeout = final_outcomes
+        .values()
+        .filter(|s| s.as_str() == "timeout")
+        .count();
+    if timeout > 0 {
+        eprintln!(
+            "[mutator] DONE  {file_key} (killed={killed}, survived={survived}, timeout={timeout}, elapsed={elapsed:.2}s, vitest-schemata)"
+        );
+    } else {
+        eprintln!(
+            "[mutator] DONE  {file_key} (killed={killed}, survived={survived}, elapsed={elapsed:.2}s, vitest-schemata)"
+        );
+    }
+}
+
+fn map_tier_failure(err: TierFailure, pool_slot: &mut Option<ReusableSchemataPool>) -> SchemataExecution {
+    match err {
+        TierFailure::TimeoutCapTooLow { message } => {
+            SchemataExecution::Done(PlanExecutionOutcome::TimeoutCapTooLow { message })
+        }
+        TierFailure::BaselineFailed {
+            command_display,
+            output_tail,
+        } => SchemataExecution::Done(PlanExecutionOutcome::BaselineFailed {
+            command_display,
+            output_tail,
+        }),
+        TierFailure::Unavailable {
+            reason,
+            record_cwd_disable,
+        } => {
+            *pool_slot = None;
+            SchemataExecution::Unavailable {
+                reason,
+                record_cwd_disable,
+            }
+        }
+    }
+}
+
+fn run_schemata_tiers<R: Runner + Sync>(
+    pool: &mut ReusableSchemataPool,
+    tiers: &[VitestConfig],
+    cached_batch: Option<&CachedSchemataBatch>,
+    state: &TierExecState<'_, R>,
+    baselines: &mut BaselineCache,
+) -> Result<(), TierFailure> {
+    let mut remaining: Vec<(usize, &Site)> = state.args.req.selected.iter().enumerate().collect();
+    for (idx, tier_cfg) in tiers.iter().enumerate() {
+        if remaining.is_empty() {
+            break;
+        }
+        let step = SchemataTierStep {
+            idx,
+            is_final: idx + 1 == tiers.len(),
+            config: tier_cfg,
+            cached_batch,
+        };
+        remaining = execute_schemata_tier(pool, &step, &remaining, state, baselines)?;
+    }
+    Ok(())
+}
+
+/// Execute zero-overlay in-memory Vitest Mutant Schemata with full P0+P1+P2 synergy.
+pub(crate) fn execute_vitest_schemata_plan<R: Runner + Sync>(
+    args: &SchemataPlanArgs<'_>,
+    resources: &mut SchemataResources<'_>,
+    runner: &R,
+    baselines: &mut BaselineCache,
+) -> SchemataExecution {
+    let t_total = Instant::now();
+    let root_resolved = resolve_path(args.req.root);
+    let force_isolate =
+        args.req.schemata_mode == SchemataMode::Isolated || args.config.isolate == Some(true);
+    let pool_key = SchemataPoolKey {
+        base: PoolKey::from_config(&root_resolved, args.cwd, args.config),
+        force_isolate,
+    };
+    let pool = match ensure_schemata_pool(resources.pool, &root_resolved, pool_key) {
+        Ok(p) => p,
+        Err(err) => return SchemataExecution::Done(PlanExecutionOutcome::OverlayError(err)),
+    };
+
+    let tiers_slice: &[VitestConfig] = if resources.tiers.is_empty() {
+        std::slice::from_ref(args.config)
+    } else {
+        resources.tiers
+    };
+    let (bundle, cached_batch) = match prepare_bundle(
+        args.req,
+        pool,
+        &tiers_slice[0],
+        args.cwd,
+        resources.batch_targets,
+    ) {
+        Ok(pair) => pair,
+        Err(early) => return early,
+    };
+
+    let outcomes = Mutex::new(HashMap::with_capacity(args.req.selected.len()));
+    let done_counter = AtomicUsize::new(0);
+    let state = TierExecState {
+        args,
+        bundle: &bundle,
+        runner,
+        boot_timeout: args.req.timeout_policy.persistent_boot(),
+        outcomes: &outcomes,
+        done_counter: &done_counter,
+    };
+    if let Err(err) =
+        run_schemata_tiers(pool, tiers_slice, cached_batch.as_ref(), &state, baselines)
+    {
+        return map_tier_failure(err, resources.pool);
+    }
+
+    let final_outcomes = outcomes.into_inner().expect("outcomes unwrap");
+    log_schemata_done(
+        args.req.file_key,
+        &final_outcomes,
+        t_total.elapsed().as_secs_f64(),
+    );
+    SchemataExecution::Done(PlanExecutionOutcome::Completed {
+        outcomes: final_outcomes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::functions::sites_in_file;
+    use crate::runner::{CommandResult, TestPlan, TimeoutPolicy};
+    use crate::vitest::VitestLauncher;
+
+    struct SubprocessPassRunner;
+    impl Runner for SubprocessPassRunner {
+        fn run(&self, _command: &Command, _cwd: &Path, _timeout: Option<f64>) -> CommandResult {
+            CommandResult {
+                code: 0,
+                timed_out: false,
+                seconds: 0.01,
+                output: String::new(),
+            }
+        }
+        fn is_verbose(&self) -> bool {
+            false
+        }
+    }
+
+    fn make_fake_vitest_repo(name: &str, node_mjs: &str, source: &str) -> (PathBuf, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("{name}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules/vitest")).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"name":"fake-schemata","type":"module"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/vitest/package.json"),
+            r#"{"name":"vitest","type":"module","exports":{"./node":"./node.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("node_modules/vitest/node.mjs"), node_mjs).unwrap();
+        let src_path = tmp.join("src/demo.ts");
+        std::fs::write(&src_path, source).unwrap();
+        (tmp, src_path)
+    }
+
+    fn make_vitest_cfg(filters: Vec<String>, source: FilterSource, isolate: Option<bool>) -> VitestConfig {
+        VitestConfig {
+            test_filters: filters,
+            filter_source: source,
+            related_source: None,
+            launcher: VitestLauncher::VitestCli,
+            config_file: None,
+            projects: Vec::new(),
+            test_name_pattern: None,
+            environment: None,
+            pool: None,
+            isolate,
+            globals: None,
+            dir: None,
+            vitest_root: None,
+            pass_with_no_tests: false,
+            test_timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn schemata_detects_state_leak_via_canary_and_re_verifies_in_isolate_true() {
+        let source = "export function check(x: number): boolean {\n  return x > 0;\n}\n";
+        let (tmp, src_path) = make_fake_vitest_repo(
+            "schemata_canary",
+            r#"
+import path from 'node:path';
+export async function createVitest(_mode, cli, viteOverrides) {
+  const plugins = viteOverrides?.plugins || [];
+  const schemataPlugin = plugins.find((p) => p.name === 'mutator:in-memory-schemata');
+  const isolate = cli.isolate !== false;
+  let active = 0;
+  let poisoned = false;
+  const project = {
+    config: { isolate },
+    provide(k, v) { if (k === '__mutator_active__') active = v; },
+    vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } },
+  };
+  let transformedCode = null;
+  return {
+    config: { root: process.cwd(), isolate, fsModuleCache: cli.fsModuleCache, sharedViteServer: cli.sharedViteServer },
+    projects: [project],
+    provide(k, v) { if (k === '__mutator_active__') active = v; },
+    state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+    watcher: { changedTests: new Set(), invalidates: new Set() },
+    async getRelevantTestSpecifications() { return [{ moduleId: 'src/demo.spec.ts' }]; },
+    async runTestSpecifications() {
+      const targetId = path.resolve(process.cwd(), 'src/demo.ts').replace(/\\/g, '/');
+      if (!transformedCode && schemataPlugin?.transform) {
+        const res = schemataPlugin.transform('', targetId);
+        if (res && res.code) transformedCode = res.code;
+      }
+      if (!transformedCode || !transformedCode.includes('__mut_gt(')) {
+        throw new Error('expected schemata transform');
+      }
+      if (active === 1) {
+        if (!isolate) poisoned = true;
+        return {
+          testModules: [{
+            moduleId: 'src/demo.spec.ts',
+            ok: () => false,
+            errors: () => [],
+            children: { allTests: () => [{ id: 't1', name: 't1', result: () => ({ state: 'failed', errors: [new Error('killed m1')] }) }] },
+          }],
+          unhandledErrors: [],
+        };
+      }
+      if (!isolate && poisoned) {
+        return {
+          testModules: [{
+            moduleId: 'src/demo.spec.ts',
+            ok: () => false,
+            errors: () => [],
+            children: { allTests: () => [{ id: 't1', name: 't1', result: () => ({ state: 'failed', errors: [new Error('leaked poison')] }) }] },
+          }],
+          unhandledErrors: [],
+        };
+      }
+      return {
+        testModules: [{
+          moduleId: 'src/demo.spec.ts',
+          ok: () => true,
+          errors: () => [],
+          children: { allTests: () => [{ id: 't1', name: 't1', result: () => ({ state: 'passed' }) }] },
+        }],
+        unhandledErrors: [],
+      };
+    },
+    async close() {},
+  };
+}
+"#,
+            source,
+        );
+        let sites = sites_in_file(source, &src_path, &tmp, "src/demo.ts");
+        assert_eq!(sites.len(), 2);
+
+        let cfg = make_vitest_cfg(vec!["src/demo.spec.ts".into()], FilterSource::Explicit, None);
+        let fallback = Command::Argv(vec!["vitest".to_string()]);
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(cfg.clone()),
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback.clone(),
+            cwd: tmp.clone(),
+        };
+        let empty_importers = HashSet::new();
+        let req = FileExecutionRequest {
+            root: &tmp,
+            source: &src_path,
+            file_key: "src/demo.ts",
+            language: "typescript",
+            original: source.as_bytes(),
+            selected: &sites,
+            plan: &plan,
+            importers: &empty_importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Auto,
+            checkpoint: None,
+        };
+        let mut pool = None;
+        let mut baselines = BaselineCache::new();
+        let res = execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &req,
+                config: &cfg,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool,
+                tiers: std::slice::from_ref(&cfg),
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines,
+        );
+        drop(pool);
+        assert!(!tmp.join("target").exists(), "zero overlays must be created in target repo");
+        match res {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                assert_eq!(outcomes.get(&sites[0].mutation_id).map(String::as_str), Some("killed"));
+                assert_eq!(
+                    outcomes.get(&sites[1].mutation_id).map(String::as_str),
+                    Some("survived"),
+                    "canary fallback must recover false kill from state leak"
+                );
+            }
+            _ => panic!("expected Completed"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn schemata_driver_ipc_error_is_never_classified_as_killed() {
+        let source = "export function check(x: number): boolean {\n  return x > 0;\n}\n";
+        let (tmp, src_path) = make_fake_vitest_repo(
+            "schemata_ipc_err",
+            r#"
+export async function createVitest(_mode, cli) {
+  let active = 0;
+  return {
+    config: { root: process.cwd(), isolate: cli.isolate !== false },
+    projects: [{
+      config: { isolate: cli.isolate !== false },
+      provide(k, v) { if (k === '__mutator_active__') active = v; },
+      vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } },
+    }],
+    provide(k, v) { if (k === '__mutator_active__') active = v; },
+    state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+    watcher: { changedTests: new Set(), invalidates: new Set() },
+    async getRelevantTestSpecifications() { return [{ moduleId: 'src/demo.spec.ts' }]; },
+    async runTestSpecifications() {
+      if (active === 0) {
+        return {
+          testModules: [{
+            moduleId: 'src/demo.spec.ts',
+            ok: () => true,
+            errors: () => [],
+            children: { allTests: () => [{ id: 't1', name: 't1', result: () => ({ state: 'passed' }) }] },
+          }],
+          unhandledErrors: [],
+        };
+      }
+      throw new Error('IPC transport broken');
+    },
+    async close() {},
+  };
+}
+"#,
+            source,
+        );
+        let sites = sites_in_file(source, &src_path, &tmp, "src/demo.ts");
+        let cfg = make_vitest_cfg(vec!["src/demo.spec.ts".into()], FilterSource::Explicit, None);
+        let fallback = Command::Argv(vec!["vitest".to_string()]);
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(cfg.clone()),
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback.clone(),
+            cwd: tmp.clone(),
+        };
+        let empty_importers = HashSet::new();
+        let req = FileExecutionRequest {
+            root: &tmp,
+            source: &src_path,
+            file_key: "src/demo.ts",
+            language: "typescript",
+            original: source.as_bytes(),
+            selected: &sites[..1],
+            plan: &plan,
+            importers: &empty_importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Auto,
+            checkpoint: None,
+        };
+        let mut pool = None;
+        let mut baselines = BaselineCache::new();
+        let res = execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &req,
+                config: &cfg,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool,
+                tiers: std::slice::from_ref(&cfg),
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines,
+        );
+        drop(pool);
+        match res {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                assert_eq!(
+                    outcomes.get(&sites[0].mutation_id).map(String::as_str),
+                    Some("survived"),
+                    "driver/IPC crash must fall back to subprocess instead of falsely marking KILLED"
+                );
+            }
+            _ => panic!("expected Completed"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn schemata_enforces_timeout_guard_and_distinct_timeout_status() {
+        let source = "export function check(x: number): boolean {\n  return x > 0;\n}\n";
+        let (tmp, src_path) = make_fake_vitest_repo(
+            "schemata_timeout_guard",
+            r#"
+export async function createVitest(_mode, cli) {
+  let active = 0;
+  return {
+    config: { root: process.cwd(), isolate: cli.isolate !== false },
+    projects: [{
+      config: { isolate: cli.isolate !== false },
+      provide(k, v) { if (k === '__mutator_active__') active = v; },
+      vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } },
+    }],
+    provide(k, v) { if (k === '__mutator_active__') active = v; },
+    state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+    watcher: { changedTests: new Set(), invalidates: new Set() },
+    async getRelevantTestSpecifications() { return [{ moduleId: 'src/demo.spec.ts' }]; },
+    async runTestSpecifications() {
+      if (active === 0) {
+        await new Promise((r) => setTimeout(r, 80));
+        return {
+          testModules: [{
+            moduleId: 'src/demo.spec.ts',
+            ok: () => true,
+            errors: () => [],
+            children: { allTests: () => [{ id: 't1', name: 't1', result: () => ({ state: 'passed' }) }] },
+          }],
+          unhandledErrors: [],
+        };
+      }
+      // Hang mutant 1 so timeout triggers; kill mutant 2 fast.
+      if (active === 1) {
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+      return {
+        testModules: [{
+          moduleId: 'src/demo.spec.ts',
+          ok: () => false,
+          errors: () => [],
+          children: { allTests: () => [{ id: 't1', name: 't1', result: () => ({ state: 'failed', errors: [new Error('k')] }) }] },
+        }],
+        unhandledErrors: [],
+      };
+    },
+    async close() {},
+  };
+}
+"#,
+            source,
+        );
+        let sites = sites_in_file(source, &src_path, &tmp, "src/demo.ts");
+        let cfg = make_vitest_cfg(vec!["src/demo.spec.ts".into()], FilterSource::Explicit, None);
+        let fallback = Command::Argv(vec!["vitest".to_string()]);
+        let plan = TestPlan::VitestPersistent {
+            config: Box::new(cfg.clone()),
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback.clone(),
+            cwd: tmp.clone(),
+        };
+        let empty_importers = HashSet::new();
+
+        // 1. Unsafe --timeout <= 1.5 * baseline hard-fails with TimeoutCapTooLow (exit 2).
+        let unsafe_req = FileExecutionRequest {
+            root: &tmp,
+            source: &src_path,
+            file_key: "src/demo.ts",
+            language: "typescript",
+            original: source.as_bytes(),
+            selected: &sites[..1],
+            plan: &plan,
+            importers: &empty_importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy {
+                factor: 10.0,
+                max_seconds: Some(0.05),
+            },
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Isolated,
+            checkpoint: None,
+        };
+        let mut pool = None;
+        let mut baselines = BaselineCache::new();
+        match execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &unsafe_req,
+                config: &cfg,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool,
+                tiers: std::slice::from_ref(&cfg),
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines,
+        ) {
+            SchemataExecution::Done(PlanExecutionOutcome::TimeoutCapTooLow { message }) => {
+                assert!(message.contains("false PASS"), "unexpected message: {message}");
+            }
+            _ => panic!("expected TimeoutCapTooLow for unsafe timeout cap"),
+        }
+
+        // 2. Mutant timeout records distinct `"timeout"` status (NEVER `"killed"`).
+        let timeout_req = FileExecutionRequest {
+            root: &tmp,
+            source: &src_path,
+            file_key: "src/demo.ts",
+            language: "typescript",
+            original: source.as_bytes(),
+            selected: &sites,
+            plan: &plan,
+            importers: &empty_importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy {
+                factor: 5.0,
+                max_seconds: Some(0.5),
+            },
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Isolated,
+            checkpoint: None,
+        };
+        match execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &timeout_req,
+                config: &cfg,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool,
+                tiers: std::slice::from_ref(&cfg),
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines,
+        ) {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                assert_eq!(
+                    outcomes.get(&sites[0].mutation_id).map(String::as_str),
+                    Some("timeout"),
+                    "hanging mutant must be recorded as timeout, never killed"
+                );
+                assert_eq!(
+                    outcomes.get(&sites[1].mutation_id).map(String::as_str),
+                    Some("killed")
+                );
+            }
+            _ => panic!("expected Completed"),
+        }
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn schemata_tiered_escalation_hit_probe_and_shared_batch_cross_file_reuse() {
+        let src_a = "export function fa(x: number): boolean {\n  return x > 0;\n}\n";
+        let src_b = "export function fb(y: number): boolean {\n  return y === 1;\n}\n";
+        let (tmp, path_a) = make_fake_vitest_repo(
+            "schemata_synergy",
+            r#"
+import fs from 'node:fs';
+import path from 'node:path';
+export async function createVitest(_mode, cli, viteOverrides) {
+  const cwd = process.cwd();
+  fs.appendFileSync(path.join(cwd, 'boots.log'), `boot:${cli.isolate}\n`);
+  const sch = (viteOverrides?.plugins || []).find((p) => p.name === 'mutator:in-memory-schemata');
+  let active = 0;
+  let probing = false;
+  const proj = {
+    config: { setupFiles: [] },
+    serializedConfig: { setupFiles: [] },
+    createSpecification(moduleId, opts) {
+      return { moduleId, project: proj, testIds: opts?.testIds || [] };
+    },
+    provide(k, v) {
+      if (k === '__mutator_active__') active = v;
+      if (k === '__mutator_probing__') probing = v;
+    },
+    vite: { moduleGraph: { getModulesByFile: () => null, invalidateModule: () => {} } },
+  };
+  return {
+    config: { root: cwd },
+    projects: [proj],
+    provide(k, v) {
+      if (k === '__mutator_active__') active = v;
+      if (k === '__mutator_probing__') probing = v;
+    },
+    state: { filesMap: new Map(), idMap: new Map(), errorsSet: new Set(), pathsSet: new Set() },
+    watcher: { changedTests: new Set(), invalidates: new Set() },
+    clearSpecificationsCache() {},
+    async getRelevantTestSpecifications(filters) {
+      return (filters || []).map((f) => ({ moduleId: path.resolve(cwd, f).replace(/\\/g, '/'), project: proj }));
+    },
+    async runTestSpecifications(specList) {
+      const names = specList.map((s) => path.basename(s.moduleId));
+      const ids = specList.map((s) => s.testIds || []);
+      fs.appendFileSync(path.join(cwd, 'runs.log'), JSON.stringify({ active, probing, names, ids }) + '\n');
+      if (active === 0 && probing) {
+        return {
+          testModules: specList.map((s) => {
+            const base = path.basename(s.moduleId);
+            if (base === 'a.spec.ts') {
+              return {
+                moduleId: s.moduleId,
+                ok: () => true,
+                errors: () => [],
+                diagnostic: () => ({ duration: 10 }),
+                children: {
+                  allTests: () => [
+                    { id: 'ta1', name: 'ta1', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [1] }), result: () => ({ state: 'passed' }) },
+                    { id: 'ta2', name: 'ta2', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [] }), result: () => ({ state: 'passed' }) },
+                  ],
+                },
+              };
+            }
+            if (base === 'tier1.spec.ts') {
+              return {
+                moduleId: s.moduleId,
+                ok: () => true,
+                errors: () => [],
+                diagnostic: () => ({ duration: 20 }),
+                children: {
+                  allTests: () => [
+                    { id: 't1_0', name: 't1_0', diagnostic: () => ({ duration: 10 }), meta: () => ({ __mutHits: [2] }), result: () => ({ state: 'passed' }) },
+                  ],
+                },
+              };
+            }
+            // b.spec.ts covers file B's disjoint IDs 3 and 4
+            return {
+              moduleId: s.moduleId,
+              ok: () => true,
+              errors: () => [],
+              diagnostic: () => ({ duration: 15 }),
+              children: {
+                allTests: () => [
+                  { id: 'tb1', name: 'tb1', diagnostic: () => ({ duration: 5 }), meta: () => ({ __mutHits: [3, 4] }), result: () => ({ state: 'passed' }) },
+                ],
+              },
+            };
+          }),
+          unhandledErrors: [],
+        };
+      }
+      if (active === 0) {
+        return {
+          testModules: specList.map((s) => ({
+            moduleId: s.moduleId,
+            ok: () => true,
+            errors: () => [],
+            children: { allTests: () => [{ id: 'c', name: 'c', result: () => ({ state: 'passed' }) }] },
+          })),
+          unhandledErrors: [],
+        };
+      }
+      // Verify Schemata transform map contains requested file(s).
+      const aOk = Boolean(sch?.transform?.('', path.resolve(cwd, 'src/demo.ts').replace(/\\/g, '/'))?.code);
+      if (!aOk) throw new Error('missing transformed src/demo.ts');
+      const killed = (active === 1 && names.includes('a.spec.ts'))
+        || (active === 2 && names.includes('tier1.spec.ts'))
+        || ((active === 3 || active === 4) && names.includes('b.spec.ts'));
+      return {
+        testModules: specList.map((s) => ({
+          moduleId: s.moduleId,
+          ok: () => !killed,
+          errors: () => [],
+          children: {
+            allTests: () => [{
+              id: 't',
+              name: 't',
+              result: () => killed ? { state: 'failed', errors: [new Error('killed')] } : { state: 'passed' },
+            }],
+          },
+        })),
+        unhandledErrors: [],
+      };
+    },
+    async close() {},
+  };
+}
+"#,
+            src_a,
+        );
+        let path_b = tmp.join("src/b.ts");
+        std::fs::write(&path_b, src_b).unwrap();
+        let sites_a = sites_in_file(src_a, &path_a, &tmp, "src/demo.ts");
+        let sites_b = sites_in_file(src_b, &path_b, &tmp, "src/b.ts");
+        assert_eq!(sites_a.len(), 2);
+        assert_eq!(sites_b.len(), 2);
+
+        // Part 1: Tiered escalation + hit-probe per-test routing on ONE warm worker (1 boot total!).
+        let tier0 = make_vitest_cfg(vec!["a.spec.ts".into()], FilterSource::ImportGraph, None);
+        let tier1 = make_vitest_cfg(vec!["tier1.spec.ts".into()], FilterSource::ImportGraph, None);
+        let fallback = Command::Argv(vec!["vitest".into()]);
+        let plan_tiered = TestPlan::VitestPersistent {
+            config: Box::new(tier0.clone()),
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback.clone(),
+            cwd: tmp.clone(),
+        };
+        let empty_importers = HashSet::new();
+        let req_tiered = FileExecutionRequest {
+            root: &tmp,
+            source: &path_a,
+            file_key: "src/demo.ts",
+            language: "typescript",
+            original: src_a.as_bytes(),
+            selected: &sites_a,
+            plan: &plan_tiered,
+            importers: &empty_importers,
+            tiered_specs: None,
+            full_graph: false,
+            timeout_policy: TimeoutPolicy::default(),
+            max_workers: Some(1),
+            schemata_mode: SchemataMode::Auto,
+            checkpoint: None,
+        };
+        let mut pool = None;
+        let mut baselines = BaselineCache::new();
+        match execute_vitest_schemata_plan(
+            &SchemataPlanArgs {
+                req: &req_tiered,
+                config: &tier0,
+                fallback: &fallback,
+                unfiltered_fallback: &fallback,
+                cwd: &tmp,
+            },
+            &mut SchemataResources {
+                pool: &mut pool,
+                tiers: &[tier0.clone(), tier1.clone()],
+                batch_targets: &[],
+            },
+            &SubprocessPassRunner,
+            &mut baselines,
+        ) {
+            SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                assert_eq!(outcomes.get(&sites_a[0].mutation_id).map(String::as_str), Some("killed"));
+                assert_eq!(outcomes.get(&sites_a[1].mutation_id).map(String::as_str), Some("killed"));
+            }
+            _ => panic!("expected tiered Completed"),
+        }
+        // Only 1 Vitest boot across BOTH tiers, and site 1 routed specifically to testId ["ta1"]!
+        let boots_t = std::fs::read_to_string(tmp.join("boots.log")).unwrap();
+        assert_eq!(boots_t.lines().count(), 1, "tiered escalation must reuse warm worker");
+        let runs_t = std::fs::read_to_string(tmp.join("runs.log")).unwrap();
+        assert!(runs_t.contains(r#""active":1,"probing":false,"names":["a.spec.ts"],"ids":[["ta1"]]"#));
+        assert!(runs_t.contains(r#""active":2,"probing":false,"names":["tier1.spec.ts"],"ids":[[]]"#));
+        drop(pool);
+
+        // Part 2: Shared multi-file explicit batch (like T5!) -> 1 boot + 1 probed baseline across 2 files!
+        let _ = std::fs::remove_file(tmp.join("boots.log"));
+        let _ = std::fs::remove_file(tmp.join("runs.log"));
+        let batch_cfg = make_vitest_cfg(
+            vec!["a.spec.ts".into(), "b.spec.ts".into()],
+            FilterSource::Explicit,
+            None,
+        );
+        let plan_batch = TestPlan::VitestPersistent {
+            config: Box::new(batch_cfg.clone()),
+            fallback: fallback.clone(),
+            unfiltered_fallback: fallback.clone(),
+            cwd: tmp.clone(),
+        };
+        let batch_targets = vec![
+            BatchProbeTarget {
+                rel: "src/demo.ts".into(),
+                original: src_a.as_bytes().to_vec(),
+                language: "typescript",
+                selected: sites_a.clone(),
+            },
+            BatchProbeTarget {
+                rel: "src/b.ts".into(),
+                original: src_b.as_bytes().to_vec(),
+                language: "typescript",
+                selected: sites_b.clone(),
+            },
+        ];
+        let mut batch_pool = None;
+        let mut batch_baselines = BaselineCache::new();
+        for (src, key, orig, sites) in [
+            (&path_a, "src/demo.ts", src_a.as_bytes(), sites_a.as_slice()),
+            (&path_b, "src/b.ts", src_b.as_bytes(), sites_b.as_slice()),
+        ] {
+            let req = FileExecutionRequest {
+                root: &tmp,
+                source: src,
+                file_key: key,
+                language: "typescript",
+                original: orig,
+                selected: sites,
+                plan: &plan_batch,
+                importers: &empty_importers,
+                tiered_specs: None,
+                full_graph: false,
+                timeout_policy: TimeoutPolicy::default(),
+                max_workers: Some(1),
+                schemata_mode: SchemataMode::Auto,
+                checkpoint: None,
+            };
+            match execute_vitest_schemata_plan(
+                &SchemataPlanArgs {
+                    req: &req,
+                    config: &batch_cfg,
+                    fallback: &fallback,
+                    unfiltered_fallback: &fallback,
+                    cwd: &tmp,
+                },
+                &mut SchemataResources {
+                    pool: &mut batch_pool,
+                    tiers: std::slice::from_ref(&batch_cfg),
+                    batch_targets: &batch_targets,
+                },
+                &SubprocessPassRunner,
+                &mut batch_baselines,
+            ) {
+                SchemataExecution::Done(PlanExecutionOutcome::Completed { outcomes }) => {
+                    assert_eq!(outcomes.len(), 2);
+                    assert_eq!(outcomes.get(&sites[0].mutation_id).map(String::as_str), Some("killed"));
+                }
+                _ => panic!("expected batch Completed for {key}"),
+            }
+        }
+        drop(batch_pool);
+        assert!(!tmp.join("target").exists(), "zero target overlays in batch mode");
+        let batch_boots = std::fs::read_to_string(tmp.join("boots.log")).unwrap();
+        assert_eq!(batch_boots.lines().count(), 1, "shared batch must reuse 1 warm worker across files");
+        let batch_runs = std::fs::read_to_string(tmp.join("runs.log")).unwrap();
+        let probed_count = batch_runs.lines().filter(|l| l.contains(r#""probing":true"#)).count();
+        assert_eq!(probed_count, 1, "shared batch must run probed baseline ONLY ONCE across both files");
+        // File B's disjoint IDs (3 and 4) routed ONLY to b.spec.ts (never a.spec.ts)!
+        assert!(batch_runs.contains(r#""active":3,"probing":false,"names":["b.spec.ts"]"#));
+        assert!(batch_runs.contains(r#""active":4,"probing":false,"names":["b.spec.ts"]"#));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

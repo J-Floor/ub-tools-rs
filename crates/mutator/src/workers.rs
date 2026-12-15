@@ -18,7 +18,11 @@ pub use crate::overlay::{
 pub(crate) use crate::overlay::{FileExecutionRequest, PlanExecutionOutcome};
 use crate::path_util::{relative_posix, resolve_path};
 use crate::probe::BatchProbeTarget;
-use crate::runner::{BaselineCache, Runner, TestPlan};
+use crate::runner::{BaselineCache, Runner, SchemataMode, TestPlan};
+use crate::schemata_runner::{
+    ReusableSchemataPool, SchemataExecution, SchemataPlanArgs, SchemataResources,
+    execute_vitest_schemata_plan,
+};
 use crate::vitest::VitestConfig;
 use crate::vitest_session::{
     ReusableVitestPool, SessionResources, VitestPlanInput, build_execution_tiers,
@@ -33,6 +37,7 @@ pub struct WorkerContext {
     disabled_persistent_cwds: HashSet<PathBuf>,
     use_cache: bool,
     pub(crate) reusable_pool: Option<ReusableVitestPool>,
+    pub(crate) reusable_schemata_pool: Option<ReusableSchemataPool>,
     batch_files: Vec<String>,
     batch_probe_targets: Vec<BatchProbeTarget>,
 }
@@ -234,6 +239,48 @@ pub(crate) fn execute_file_plan<R: Runner + Sync>(
     }
 }
 
+fn try_execute_vitest_schemata<R: Runner + Sync>(
+    req: &FileExecutionRequest<'_>,
+    plan: &VitestPlanInput<'_>,
+    tiers: &[VitestConfig],
+    batch_targets: &[BatchProbeTarget],
+    runner: &R,
+    baselines: &mut BaselineCache,
+    ctx: &mut WorkerContext,
+) -> Option<PlanExecutionOutcome> {
+    if req.schemata_mode == SchemataMode::Disabled || !crate::schemata::supports_language(req.language)
+    {
+        return None;
+    }
+    let args = SchemataPlanArgs {
+        req,
+        config: plan.config,
+        fallback: plan.fallback,
+        unfiltered_fallback: plan.unfiltered_fallback,
+        cwd: plan.cwd,
+    };
+    let mut resources = SchemataResources {
+        pool: &mut ctx.reusable_schemata_pool,
+        tiers,
+        batch_targets,
+    };
+    match execute_vitest_schemata_plan(&args, &mut resources, runner, baselines) {
+        SchemataExecution::Done(outcome) => Some(outcome),
+        SchemataExecution::Unavailable {
+            reason,
+            record_cwd_disable,
+        } => {
+            eprintln!(
+                "[mutator] WARN: Vitest schemata unavailable ({reason}); falling back to overlay worker."
+            );
+            if record_cwd_disable {
+                ctx.disable_persistent(plan.cwd.to_path_buf());
+            }
+            None
+        }
+    }
+}
+
 fn dispatch_vitest_persistent<R: Runner + Sync>(
     req: &FileExecutionRequest<'_>,
     plan: &VitestPlanInput<'_>,
@@ -258,9 +305,35 @@ fn dispatch_vitest_persistent<R: Runner + Sync>(
         ));
     };
     let tiers = build_execution_tiers(req.tiered_specs.as_ref(), plan.config, req.full_graph);
-    let tier_overlays =
-        compute_tier_overlays(ctx, &root_resolved, &relative, plan.cwd, &tiers, req.importers);
     let batch_targets = ctx.batch_probe_targets().to_vec();
+    if let Some(outcome) =
+        try_execute_vitest_schemata(req, plan, &tiers, &batch_targets, runner, baselines, ctx)
+    {
+        return outcome;
+    }
+
+    // If Schemata skipped eager ImportGraph and fell back, populate importers lazily for overlays/subprocess.
+    let lazy_importers = (req.importers.is_empty() && has_js_extension(Path::new(&relative)))
+        .then(|| ctx.importers_of(&root_resolved, &relative));
+    let eff_importers = lazy_importers.as_ref().unwrap_or(req.importers);
+    let fallback_req = FileExecutionRequest {
+        importers: eff_importers,
+        tiered_specs: req.tiered_specs.clone(),
+        ..*req
+    };
+    if ctx.is_persistent_disabled(plan.cwd) {
+        return execute_subprocess_plan(
+            &fallback_req,
+            runner,
+            baselines,
+            plan.fallback,
+            plan.cwd,
+            plan.config.config_file.as_deref(),
+        );
+    }
+
+    let tier_overlays =
+        compute_tier_overlays(ctx, &root_resolved, &relative, plan.cwd, &tiers, eff_importers);
     let mut persistent_disabled = false;
     let outcome = {
         let mut resources = SessionResources {
@@ -270,7 +343,7 @@ fn dispatch_vitest_persistent<R: Runner + Sync>(
             tier_overlays: &tier_overlays,
             batch_targets: &batch_targets,
         };
-        execute_vitest_persistent_plan(req, plan, &mut resources, runner, baselines)
+        execute_vitest_persistent_plan(&fallback_req, plan, &mut resources, runner, baselines)
     };
     if persistent_disabled {
         ctx.disable_persistent(plan.cwd.to_path_buf());
@@ -1065,6 +1138,7 @@ mod tests {
             full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
+            schemata_mode: SchemataMode::Disabled,
             checkpoint: Some(&sink),
         };
         let runner = BaselinePassKillMutants {
@@ -1217,6 +1291,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
+            schemata_mode: SchemataMode::Disabled,
             checkpoint: None,
         };
         let mut pre_baselines = BaselineCache::new();
@@ -1256,6 +1331,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
+            schemata_mode: SchemataMode::Disabled,
             checkpoint: None,
         };
         let mut baselines = BaselineCache::new();
@@ -1305,6 +1381,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
+            schemata_mode: SchemataMode::Disabled,
             checkpoint: None,
         };
         match execute_file_plan(
@@ -1337,6 +1414,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
+            schemata_mode: SchemataMode::Disabled,
             checkpoint: None,
         };
         match execute_file_plan(
@@ -1370,6 +1448,7 @@ export async function createVitest(_mode, _cli, overrides) {{
             full_graph: false,
             timeout_policy: TimeoutPolicy::default(),
             max_workers: Some(1),
+            schemata_mode: SchemataMode::Disabled,
             checkpoint: None,
         };
         match execute_file_plan(&req2, &FallbackRunner, &mut baselines, &mut ctx) {
@@ -1652,6 +1731,7 @@ export async function createVitest(_mode, _cli, overrides) {{
                 max_seconds: Some(30.0),
             },
             max_workers: Some(1),
+            schemata_mode: SchemataMode::Disabled,
             checkpoint: None,
         };
         let mut baselines = BaselineCache::new();
@@ -1842,6 +1922,7 @@ export async function createVitest(_mode, _cli, overrides) {{
                 full_graph: false,
                 timeout_policy: TimeoutPolicy::default(),
                 max_workers: Some(2),
+                schemata_mode: SchemataMode::Disabled,
                 checkpoint: None,
             };
             match execute_file_plan(&req_a, &PersistentAllowedRunner, &mut baselines, &mut ctx) {
@@ -1870,6 +1951,7 @@ export async function createVitest(_mode, _cli, overrides) {{
                 full_graph: false,
                 timeout_policy: TimeoutPolicy::default(),
                 max_workers: Some(2),
+                schemata_mode: SchemataMode::Disabled,
                 checkpoint: None,
             };
             match execute_file_plan(&req_b, &PersistentAllowedRunner, &mut baselines, &mut ctx) {
@@ -2050,6 +2132,7 @@ export async function createVitest(_mode, _cli, overrides) {{
                     full_graph: false,
                     timeout_policy: TimeoutPolicy::default(),
                     max_workers: Some(1),
+                    schemata_mode: SchemataMode::Disabled,
                     checkpoint: None,
                 };
                 match execute_file_plan(&req, &NoSubprocess, &mut baselines, &mut ctx) {

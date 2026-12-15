@@ -86,6 +86,18 @@ pub enum PersistentRunnerMode {
     Disabled,
 }
 
+/// Execution mode for zero-overlay in-memory Vitest Mutant Schemata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchemataMode {
+    /// Default: in-memory Mutant Schemata with `isolate: false` + state guard + canary auto-fallback.
+    #[default]
+    Auto,
+    /// In-memory Mutant Schemata with explicit `isolate: true` (`--isolate`).
+    Isolated,
+    /// Opt out of Schemata and use disk-overlay workers (`--no-schemata`).
+    Disabled,
+}
+
 /// Either a shell command string (`--test-command`) or an argument vector.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Command {
