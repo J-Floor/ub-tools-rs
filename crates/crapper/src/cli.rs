@@ -14,7 +14,7 @@ use crate::metrics::write_metrics;
 use crate::model::Entry;
 use crate::path_util::{resolve_path, to_posix};
 use crate::report::{format_json, format_report};
-use crate::runners::run_coverage;
+use crate::runners::run_coverage_scoped;
 
 const SCOPED_CACHE_BYPASS_MAX_FILES: usize = 32;
 
@@ -454,7 +454,10 @@ fn coverage_bundle(options: &Options, root: &Path, files: &[PathBuf]) -> Option<
         )),
     )
     .ok();
-    let status = run_coverage(root, files, options.coverage_command.as_deref());
+    let scoped = options.changed_functions
+        || options.changed
+        || (!options.positionals.is_empty() && files.len() <= SCOPED_CACHE_BYPASS_MAX_FILES);
+    let status = run_coverage_scoped(root, files, options.coverage_command.as_deref(), scoped);
     if options
         .coverage_command
         .as_deref()

@@ -56,3 +56,25 @@ pub(crate) fn resolve_path(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     strip_verbatim(lexical_normalize(&abs))
 }
+
+/// Compute `path` relative to `root` as a forward-slash string, resolving both first.
+pub fn relative_posix(path: &Path, root: &Path) -> Option<String> {
+    let resolved_path = resolve_path(path);
+    let resolved_root = resolve_path(root);
+    resolved_path
+        .strip_prefix(&resolved_root)
+        .ok()
+        .map(to_posix)
+}
+
+/// Normalize a relative path into a platform-appropriate lookup key.
+pub fn lookup_key(rel: &str) -> String {
+    #[cfg(windows)]
+    {
+        rel.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        rel.to_string()
+    }
+}
