@@ -399,3 +399,41 @@ fn base_ref_compares_against_commit_and_cli_help_succeeds() {
     assert_eq!(help_code, 0);
     assert!(help_out.contains("init-layers"));
 }
+
+#[test]
+fn full_combined_single_pass_matches_warm_and_selective_directions() {
+    let repo = TempRepo::new("full_combined_parity");
+    repo.write(
+        "vite.config.ts",
+        "export default { resolve: { alias: { '@shared': resolve(__dirname, 'src/shared') } } };\n",
+    );
+    repo.write("src/shared/theme.css", "body { color: #000; }\n");
+    repo.write("src/shared/env.d.ts", "export interface Env { ok: boolean }\n");
+    repo.write(
+        "src/shared/math.ts",
+        "export function double(n: number) {\n  try { return n * 2; } catch (e) {}\n}\n",
+    );
+    repo.write(
+        "src/app.ts",
+        "import '@shared/theme.css';\nimport type { Env } from '@shared/env';\nimport { double } from '@shared/math';\nexport const res = double(2);\n",
+    );
+
+    let (cold_code, cold_rep, _) = repo.run_json(&["--full", "--no-cache"]);
+    assert_eq!(cold_code, 2);
+    assert_eq!(cold_rep.summary.cache_hits, 0);
+    assert!(cold_rep.summary.cache_misses >= 4);
+    assert!(rule_names(&cold_rep).contains(&"guard.empty_error_handler"));
+    assert!(!rule_names(&cold_rep).contains(&"contract.broken_import"));
+
+    let (seed_code, seed_rep, _) = repo.run_json(&["--full"]);
+    assert_eq!(seed_code, cold_code);
+    assert_eq!(seed_rep.summary.total_errors, cold_rep.summary.total_errors);
+    assert_eq!(seed_rep.summary.total_warnings, cold_rep.summary.total_warnings);
+
+    let (warm_code, warm_rep, _) = repo.run_json(&["--full"]);
+    assert_eq!(warm_code, cold_code);
+    assert!(warm_rep.summary.cache_hits >= 4);
+    assert_eq!(warm_rep.summary.cache_misses, 0);
+    assert_eq!(warm_rep.summary.total_errors, cold_rep.summary.total_errors);
+    assert_eq!(warm_rep.summary.total_warnings, cold_rep.summary.total_warnings);
+}

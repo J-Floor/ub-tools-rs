@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use ub_runtime::{
@@ -16,6 +16,13 @@ const INDEX_CACHE_TOOL: &str = "bouncer-index";
 const INDEX_CACHE_VERSION: u32 = 1;
 const MAX_CACHED_FILES: usize = 500_000;
 const MAX_ITEMS_PER_FILE: usize = 50_000;
+
+/// Controls when `RepoIndex` rewrites the `UBC1` cache after cache misses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheWritePolicy {
+    AlwaysOnMiss,
+    SkipSmallDelta { max_misses: usize },
+}
 
 /// Resolved outgoing dependency edge from one repository file to another.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,16 +144,88 @@ fn decode_index_cache(bytes: &[u8]) -> Option<HashMap<String, IndexedFile>> {
     Some(out)
 }
 
+pub(crate) fn index_cache_path(root: &Path) -> PathBuf {
+    repo_cache_path(INDEX_CACHE_TOOL, INDEX_CACHE_VERSION, root)
+}
+
+pub(crate) fn load_index_cache(cache_path: &Path) -> HashMap<String, IndexedFile> {
+    load_cache_file(cache_path)
+        .and_then(|bytes| decode_index_cache(&bytes))
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_index_cache(cache_path: &Path, entries: &BTreeMap<String, IndexedFile>) {
+    save_cache_file(cache_path, &encode_index_cache(entries));
+}
+
+fn should_write_cache(
+    policy: CacheWritePolicy,
+    cache_misses: usize,
+    prior_len: usize,
+    next_len: usize,
+) -> bool {
+    if cache_misses == 0 && prior_len == next_len {
+        return false;
+    }
+    match policy {
+        CacheWritePolicy::AlwaysOnMiss => true,
+        CacheWritePolicy::SkipSmallDelta { max_misses } => {
+            let deleted = prior_len.saturating_sub(next_len);
+            prior_len == 0 || (cache_misses + deleted) > max_misses
+        }
+    }
+}
+
+struct FileResolution {
+    rel: String,
+    edges: Vec<ResolvedEdge>,
+    bad: Vec<(String, usize)>,
+}
+
+fn resolve_file_edges(
+    item: &IndexedFile,
+    resolver: &ProjectResolver,
+) -> FileResolution {
+    let mut edges = Vec::new();
+    let mut bad = Vec::new();
+    for raw in &item.raw_imports {
+        match resolver.resolve_import(&item.rel_posix, &item.language, raw) {
+            ResolvedImport::Internal(target) if target != item.rel_posix => {
+                edges.push(ResolvedEdge {
+                    target,
+                    line: raw.line,
+                    is_type_only: raw.is_type_only,
+                });
+            }
+            ResolvedImport::UnresolvedLocal(spec) => bad.push((spec, raw.line)),
+            _ => {}
+        }
+    }
+    FileResolution {
+        rel: item.rel_posix.clone(),
+        edges,
+        bad,
+    }
+}
+
 impl RepoIndex {
     /// Build a full repository import/export index using `UBC1` caching when `use_cache` is true.
     pub fn build(root: &Path, files: Vec<RepoFile>, use_cache: bool) -> Self {
+        Self::build_with_policy(root, files, use_cache, CacheWritePolicy::AlwaysOnMiss)
+    }
+
+    /// Build a repository index while controlling when small incremental deltas rewrite cache.
+    pub fn build_with_policy(
+        root: &Path,
+        files: Vec<RepoFile>,
+        use_cache: bool,
+        policy: CacheWritePolicy,
+    ) -> Self {
         let resolver = ProjectResolver::load(root, &files);
-        let cache_path =
-            use_cache.then(|| repo_cache_path(INDEX_CACHE_TOOL, INDEX_CACHE_VERSION, root));
+        let cache_path = use_cache.then(|| index_cache_path(root));
         let prior = cache_path
             .as_deref()
-            .and_then(load_cache_file)
-            .and_then(|bytes| decode_index_cache(&bytes))
+            .map(load_index_cache)
             .unwrap_or_default();
 
         struct ParsedItem {
@@ -213,47 +292,43 @@ impl RepoIndex {
         }
 
         if let Some(path) = cache_path
-            && (cache_misses > 0 || prior.len() != cache_map.len())
+            && should_write_cache(policy, cache_misses, prior.len(), cache_map.len())
         {
-            save_cache_file(&path, &encode_index_cache(&cache_map));
+            save_index_cache(&path, &cache_map);
         }
+
+        Self::from_parsed(resolver, file_map, indexed, cache_hits, cache_misses)
+    }
+
+    pub(crate) fn from_parsed(
+        resolver: ProjectResolver,
+        files: BTreeMap<String, RepoFile>,
+        indexed: HashMap<String, IndexedFile>,
+        cache_hits: usize,
+        cache_misses: usize,
+    ) -> Self {
+        let keys: Vec<&String> = files.keys().collect();
+        let resolved_rows: Vec<FileResolution> = keys
+            .par_iter()
+            .filter_map(|rel| indexed.get(*rel).map(|item| resolve_file_edges(item, &resolver)))
+            .collect();
 
         let mut forward: HashMap<String, Vec<ResolvedEdge>> = HashMap::new();
         let mut reverse_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut unresolved: HashMap<String, Vec<(String, usize)>> = HashMap::new();
 
-        for rel in file_map.keys() {
-            let Some(item) = indexed.get(rel) else {
-                continue;
-            };
-            let mut edges = Vec::new();
-            let mut bad = Vec::new();
-            for raw in &item.raw_imports {
-                match resolver.resolve_import(&item.rel_posix, &item.language, raw) {
-                    ResolvedImport::Internal(target) => {
-                        if target != item.rel_posix {
-                            reverse_sets
-                                .entry(target.clone())
-                                .or_default()
-                                .insert(item.rel_posix.clone());
-                            edges.push(ResolvedEdge {
-                                target,
-                                line: raw.line,
-                                is_type_only: raw.is_type_only,
-                            });
-                        }
-                    }
-                    ResolvedImport::External => {}
-                    ResolvedImport::UnresolvedLocal(spec) => {
-                        bad.push((spec, raw.line));
-                    }
-                }
+        for row in resolved_rows {
+            for edge in &row.edges {
+                reverse_sets
+                    .entry(edge.target.clone())
+                    .or_default()
+                    .insert(row.rel.clone());
             }
-            if !edges.is_empty() {
-                forward.insert(item.rel_posix.clone(), edges);
+            if !row.edges.is_empty() {
+                forward.insert(row.rel.clone(), row.edges);
             }
-            if !bad.is_empty() {
-                unresolved.insert(item.rel_posix.clone(), bad);
+            if !row.bad.is_empty() {
+                unresolved.insert(row.rel, row.bad);
             }
         }
 
@@ -263,7 +338,7 @@ impl RepoIndex {
             .collect();
 
         Self {
-            files: file_map,
+            files,
             indexed,
             forward,
             reverse,

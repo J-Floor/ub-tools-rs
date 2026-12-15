@@ -5,6 +5,7 @@ pub mod contract;
 pub mod deps;
 pub mod discover;
 pub mod exports;
+pub mod full_scan;
 pub mod guard;
 pub mod imports;
 pub mod index;
