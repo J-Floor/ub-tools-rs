@@ -1118,7 +1118,7 @@ mod tests {
     #[test]
     fn resolves_tsconfig_jsonc_aliases_and_type_only_imports() {
         let dir = std::env::temp_dir().join(format!(
-            "ub_check_imports_ts_{}",
+            "bouncer_imports_ts_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1177,7 +1177,7 @@ mod tests {
     use crate::secret_test_only::Helper;
 }
 "#;
-        let raw = extract_imports(src, "rust", "crates/ub-check/src/guard.rs");
+        let raw = extract_imports(src, "rust", "crates/bouncer/src/guard.rs");
         let specs: Vec<&str> = raw.iter().map(|r| r.specifier.as_str()).collect();
         assert!(specs.contains(&"crate::model::Finding"));
         assert!(!specs.iter().any(|s| s.contains("secret_test_only")));

@@ -40,7 +40,7 @@ pub fn format_text(report: &CheckReport) -> String {
 }
 
 pub fn format_json(report: &CheckReport) -> String {
-    let mut json = serde_json::to_string_pretty(report).expect("serialize ub-check JSON report");
+    let mut json = serde_json::to_string_pretty(report).expect("serialize bouncer JSON report");
     json.push('\n');
     json
 }
@@ -71,15 +71,15 @@ pub fn format_stderr_verdict(report: &CheckReport, exit_code: i32) -> String {
 
     if exit_code != 0 || !report.summary.passed {
         format!(
-            "[ub-check] FAIL (exit {exit_code}): mode={mode_label} errors={errs} warnings={warns} ({parts}, elapsed={ms}ms)."
+            "[bouncer] FAIL (exit {exit_code}): mode={mode_label} errors={errs} warnings={warns} ({parts}, elapsed={ms}ms)."
         )
     } else if warns > 0 {
         format!(
-            "[ub-check] WARN (exit 0): mode={mode_label} errors=0 warnings={warns} ({parts}, elapsed={ms}ms). Review warnings or pass --strict to fail."
+            "[bouncer] WARN (exit 0): mode={mode_label} errors=0 warnings={warns} ({parts}, elapsed={ms}ms). Review warnings or pass --strict to fail."
         )
     } else {
         format!(
-            "[ub-check] PASS (exit 0): mode={mode_label} errors=0 warnings=0 ({parts}, elapsed={ms}ms)."
+            "[bouncer] PASS (exit 0): mode={mode_label} errors=0 warnings=0 ({parts}, elapsed={ms}ms)."
         )
     }
 }

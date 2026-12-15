@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn incremental_reports_only_newly_introduced_cycles_and_fanout_spikes() {
-        let dir = std::env::temp_dir().join(format!("ub_check_deps_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bouncer_deps_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let a_base = "import { b } from './b';\nexport const a = () => b();\n";

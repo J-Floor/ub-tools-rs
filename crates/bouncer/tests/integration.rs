@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use ub_check_lib::cli::run_with_io;
-use ub_check_lib::layers::LayersConfig;
-use ub_check_lib::model::CheckReport;
+use bouncer_lib::cli::run_with_io;
+use bouncer_lib::layers::LayersConfig;
+use bouncer_lib::model::CheckReport;
 use ub_runtime::repo_cache_path;
 
 struct TempRepo {
@@ -17,7 +17,7 @@ impl TempRepo {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "ub_check_int_{label}_{}_{nanos}",
+            "bouncer_int_{label}_{}_{nanos}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -91,7 +91,7 @@ impl TempRepo {
 
 impl Drop for TempRepo {
     fn drop(&mut self) {
-        for tool in ["ub-check-guard", "ub-check-index"] {
+        for tool in ["bouncer-guard", "bouncer-index"] {
             let p = repo_cache_path(tool, 1, &self.dir);
             let _ = std::fs::remove_file(p);
         }
@@ -151,8 +151,8 @@ fn guard_incremental_ignores_legacy_catches_new_violations_and_checks_cache_pari
         "only bare ub-guard-allow should fail while justified allow is exempted"
     );
 
-    assert!(!repo_cache_path("ub-check-index", 1, &repo.dir).exists());
-    assert!(!repo_cache_path("ub-check-guard", 1, &repo.dir).exists());
+    assert!(!repo_cache_path("bouncer-index", 1, &repo.dir).exists());
+    assert!(!repo_cache_path("bouncer-guard", 1, &repo.dir).exists());
 
     let (uncached_code, uncached_rep, _) = repo.run_json(&["--full", "--only", "guard", "--no-cache"]);
     assert_eq!(uncached_code, 2);

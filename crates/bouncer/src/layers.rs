@@ -231,8 +231,8 @@ mod tests {
         assert!(glob_match("src/domain/**", "src/domain/order/calc.ts"));
         assert!(glob_match("src/domain/**", "src/domain/index.ts"));
         assert!(!glob_match("src/domain/**", "src/infra/db.ts"));
-        assert!(glob_match("crates/*/src/*.rs", "crates/ub-check/src/lib.rs"));
-        assert!(!glob_match("crates/*/src/*.rs", "crates/ub-check/src/sub/lib.rs"));
+        assert!(glob_match("crates/*/src/*.rs", "crates/bouncer/src/lib.rs"));
+        assert!(!glob_match("crates/*/src/*.rs", "crates/bouncer/src/sub/lib.rs"));
     }
 
     #[test]

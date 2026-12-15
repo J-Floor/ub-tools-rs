@@ -1,5 +1,5 @@
 [package]
-name = "ub-check"
+name = "bouncer"
 version = "0.1.0"
 edition = "2024"
 license = "0BSD"
@@ -7,11 +7,11 @@ publish = false
 description = "Fast multi-language quality gate for AI-assisted coding (guard, deps, contract)"
 
 [lib]
-name = "ub_check_lib"
+name = "bouncer_lib"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ub-check"
+name = "bouncer"
 path = "src/main.rs"
 
 [dependencies]

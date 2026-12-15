@@ -13,7 +13,7 @@ use crate::parser::{
     end_line, is_rust_cfg_test, node_text, parse_units, preceding_rust_attrs, start_line,
 };
 
-const GUARD_CACHE_TOOL: &str = "ub-check-guard";
+const GUARD_CACHE_TOOL: &str = "bouncer-guard";
 const GUARD_CACHE_VERSION: u32 = 1;
 const MAX_CACHED_FILES: usize = 500_000;
 

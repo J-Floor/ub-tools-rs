@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ub_runtime::FileStamp;
 
-/// Quality-gate checking directions supported by `ub-check`.
+/// Quality-gate checking directions supported by `bouncer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckDirection {
@@ -60,7 +60,7 @@ impl Severity {
     }
 }
 
-/// Single diagnostic produced by any `ub-check` direction.
+/// Single diagnostic produced by any `bouncer` direction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub direction: CheckDirection,
@@ -99,7 +99,7 @@ pub struct ReportSummary {
     pub by_direction: BTreeMap<String, DirectionSummary>,
 }
 
-/// Versioned `v1` JSON report contract emitted by `ub-check --json`.
+/// Versioned `v1` JSON report contract emitted by `bouncer --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReport {
     pub version: u32,
@@ -117,7 +117,7 @@ impl CheckReport {
         }
         Self {
             version: 1,
-            tool: "ub-check".to_string(),
+            tool: "bouncer".to_string(),
             mode,
             summary: ReportSummary {
                 by_direction,

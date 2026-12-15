@@ -12,7 +12,7 @@ use crate::imports::{ProjectResolver, ResolvedImport, extract_imports_from_units
 use crate::model::{ExportedSymbol, IndexedFile, RawImport, SymbolKind};
 use crate::parser::parse_units;
 
-const INDEX_CACHE_TOOL: &str = "ub-check-index";
+const INDEX_CACHE_TOOL: &str = "bouncer-index";
 const INDEX_CACHE_VERSION: u32 = 1;
 const MAX_CACHED_FILES: usize = 500_000;
 const MAX_ITEMS_PER_FILE: usize = 50_000;
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn builds_and_reuses_ubc1_cache_with_zero_misses_on_warm_hit() {
         let dir = std::env::temp_dir().join(format!(
-            "ub_check_index_cache_{}",
+            "bouncer_index_cache_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

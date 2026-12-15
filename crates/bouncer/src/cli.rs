@@ -19,8 +19,8 @@ use crate::report::{format_json, format_stderr_verdict, format_text};
 
 const HELP_TEXT: &str = "\
 Usage:
-  ub-check [options] [paths...]
-  ub-check init-layers [--root <path>] [--output <path>] [--stdout] [--force]
+  bouncer [options] [paths...]
+  bouncer init-layers [--root <path>] [--output <path>] [--stdout] [--force]
 
 Fast multi-language quality gate across three directions:
   guard     anti-slop, empty error handlers, suppressions, skipped/assertionless tests
@@ -50,7 +50,7 @@ Exit codes:
 ";
 
 const INIT_LAYERS_HELP: &str = "\
-Usage: ub-check init-layers [options]
+Usage: bouncer init-layers [options]
 
 Scan repository imports and generate a starter .ub-layers.json rules file.
 
@@ -216,19 +216,19 @@ fn run_init_layers(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
             "--root" => match next_arg(args, &mut i, "--root") {
                 Ok(v) => root = PathBuf::from(v),
                 Err(msg) => {
-                    let _ = writeln!(err, "[ub-check] ERROR (exit 1): {msg}");
+                    let _ = writeln!(err, "[bouncer] ERROR (exit 1): {msg}");
                     return 1;
                 }
             },
             "--output" => match next_arg(args, &mut i, "--output") {
                 Ok(v) => output = Some(PathBuf::from(v)),
                 Err(msg) => {
-                    let _ = writeln!(err, "[ub-check] ERROR (exit 1): {msg}");
+                    let _ = writeln!(err, "[bouncer] ERROR (exit 1): {msg}");
                     return 1;
                 }
             },
             other => {
-                let _ = writeln!(err, "[ub-check] ERROR (exit 1): unknown init-layers option `{other}`");
+                let _ = writeln!(err, "[bouncer] ERROR (exit 1): unknown init-layers option `{other}`");
                 return 1;
             }
         }
@@ -257,7 +257,7 @@ fn run_init_layers(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
     if dest.exists() && !force {
         let _ = writeln!(
             err,
-            "[ub-check] ERROR (exit 1): {} already exists (pass --force or --stdout)",
+            "[bouncer] ERROR (exit 1): {} already exists (pass --force or --stdout)",
             dest.display()
         );
         return 1;
@@ -265,14 +265,14 @@ fn run_init_layers(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
     if let Err(exc) = atomic_write(&dest, json.as_bytes()) {
         let _ = writeln!(
             err,
-            "[ub-check] ERROR (exit 1): failed to write {}: {exc}",
+            "[bouncer] ERROR (exit 1): failed to write {}: {exc}",
             dest.display()
         );
         return 1;
     }
     let _ = writeln!(
         err,
-        "[ub-check] PASS (exit 0): wrote starter layers config to {} ({} layers).",
+        "[bouncer] PASS (exit 0): wrote starter layers config to {} ({} layers).",
         dest.display(),
         cfg.layers.len()
     );
@@ -410,7 +410,7 @@ fn run_incremental_mode(
     let snap = match git_changed_snapshot(root_resolved, opts.base.as_deref()) {
         Ok(s) => s,
         Err(exc) => {
-            let _ = writeln!(err, "[ub-check] ERROR (exit 1): {}", exc.message);
+            let _ = writeln!(err, "[bouncer] ERROR (exit 1): {}", exc.message);
             return 1;
         }
     };
@@ -588,7 +588,7 @@ pub fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
     let opts = match parse_main_args(args) {
         Ok(o) => o,
         Err(msg) => {
-            let _ = writeln!(err, "[ub-check] ERROR (exit 1): {msg}");
+            let _ = writeln!(err, "[bouncer] ERROR (exit 1): {msg}");
             return 1;
         }
     };
@@ -604,7 +604,7 @@ pub fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
         match load_layers_config(&root_resolved, opts.layers_path.as_deref()) {
             Ok(cfg) => cfg,
             Err(msg) => {
-                let _ = writeln!(err, "[ub-check] ERROR (exit 1): {msg}");
+                let _ = writeln!(err, "[bouncer] ERROR (exit 1): {msg}");
                 return 1;
             }
         }
