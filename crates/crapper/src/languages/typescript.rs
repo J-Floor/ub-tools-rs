@@ -53,6 +53,7 @@ const PARENTHESES_ONLY: &[&str] = &["parenthesized_expression"];
 
 static PYTHON_PARITY: AtomicBool = AtomicBool::new(false);
 
+/// Process-global and set-once by design: a gate sets it before any analysis and never clears it.
 /// Make TypeScript analysis follow the Python crapper rules where this port is broader: only
 /// parentheses wrap a callback, and a variable initializer must itself be the function.
 pub fn set_python_parity(enabled: bool) {

@@ -86,6 +86,9 @@ fn is_literal_kind(kind: &str) -> bool {
     )
 }
 
+/// Operator tokens kept as symbols. This is the Python dryer's set for every language, on purpose:
+/// `**=`, `??=`, `||=`, `&&=` and `...` are ordinary nodes there, so TypeScript spreads and Go
+/// variadics normalize the same way. Upstream's wider set (and Swift's `..<`, kept) is not used.
 fn is_operator(kind: &str) -> bool {
     matches!(
         kind,
