@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
+use crate::languages::typescript::python_parity;
 use crate::path_util::{resolve_path, to_posix};
 
 pub const EXTENSIONS: &[(&str, &str)] = &[
@@ -85,6 +86,10 @@ pub(crate) fn path_suffix(path: &Path) -> Option<&str> {
     Some(&name[dot..])
 }
 
+/// Extensions and directories the Python crapper does not know. Skipped in Python-parity mode.
+const SWIFT_VUE_EXTENSIONS: &[&str] = &[".swift", ".vue"];
+const SWIFT_SKIP_DIRS: &[&str] = &[".build", ".swiftpm", "DerivedData"];
+
 pub fn language_of(path: impl AsRef<Path>) -> Option<&'static str> {
     let file_path = path.as_ref();
     let name = file_path.file_name()?.to_str()?;
@@ -92,6 +97,9 @@ pub fn language_of(path: impl AsRef<Path>) -> Option<&'static str> {
         return None;
     }
     let suffix = path_suffix(file_path)?;
+    if python_parity() && SWIFT_VUE_EXTENSIONS.contains(&suffix) {
+        return None;
+    }
     EXTENSIONS
         .iter()
         .find(|&&(ext, _)| ext == suffix)
@@ -143,6 +151,9 @@ pub fn is_test_file(path: impl AsRef<Path>) -> bool {
 }
 
 fn is_skipped_dir_name(name: &str) -> bool {
+    if python_parity() && SWIFT_SKIP_DIRS.contains(&name) {
+        return false;
+    }
     SKIP_DIRS.contains(&name) || TEST_DIRS.contains(&name)
 }
 
@@ -154,6 +165,10 @@ fn walk_root(root: &Path) -> Vec<PathBuf> {
     if resolved_root.is_file() {
         return vec![resolved_root];
     }
+    let parity = python_parity();
+    // The Python crapper tests the path as given, `src/...`, not the absolute path, so a
+    // checkout under a directory called `test` is still scored.
+    let relative_base = resolved_root.parent().map(Path::to_path_buf);
     let mut found = Vec::new();
     let walker = WalkDir::new(&resolved_root)
         .into_iter()
@@ -168,14 +183,25 @@ fn walk_root(root: &Path) -> Vec<PathBuf> {
             true
         });
     for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
         let path = entry.path();
-        if language_of(path).is_none() || is_test_file(path) {
+        let is_file = entry.file_type().is_file() || (parity && path.is_file());
+        if !is_file || language_of(path).is_none() {
             continue;
         }
-        found.push(path.to_path_buf());
+        let tested = match (&relative_base, parity) {
+            (Some(base), true) => path
+                .strip_prefix(base)
+                .map_or(is_test_file(path), is_test_file),
+            _ => is_test_file(path),
+        };
+        if tested {
+            continue;
+        }
+        found.push(if parity {
+            resolve_path(path)
+        } else {
+            path.to_path_buf()
+        });
     }
     found
 }

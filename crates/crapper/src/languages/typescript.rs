@@ -59,7 +59,7 @@ pub fn set_python_parity(enabled: bool) {
     PYTHON_PARITY.store(enabled, Ordering::Relaxed);
 }
 
-fn python_parity() -> bool {
+pub(crate) fn python_parity() -> bool {
     PYTHON_PARITY.load(Ordering::Relaxed)
 }
 
