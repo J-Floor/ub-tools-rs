@@ -115,16 +115,12 @@ fn is_operator(kind: &str) -> bool {
             | "*="
             | "/="
             | "%="
-            | "**="
             | "&="
             | "|="
             | "^="
             | "<<="
             | ">>="
             | ">>>="
-            | "??="
-            | "||="
-            | "&&="
             | "!"
             | "~"
             | "++"
@@ -138,7 +134,6 @@ fn is_operator(kind: &str) -> bool {
             | ":="
             | "=>"
             | "?"
-            | "..."
             | "..<"
     )
 }
@@ -206,6 +201,10 @@ fn sym_with_text(text: &str) -> NormNode {
 fn is_plain_literal<N: SyntaxNode>(node: &N) -> bool {
     if !is_literal_kind(node.kind()) {
         return false;
+    }
+    // Python dryer treats a TypeScript template string as one literal, substitutions included.
+    if node.kind() == "template_string" {
+        return true;
     }
     !node
         .children()
