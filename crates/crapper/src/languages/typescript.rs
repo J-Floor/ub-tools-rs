@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tree_sitter::Node;
 
@@ -48,6 +49,27 @@ pub(crate) const WRAPPERS: &[&str] = &[
 ];
 
 const WRAPPER_SKIP: &[&str] = &["type_arguments", "comment"];
+const PARENTHESES_ONLY: &[&str] = &["parenthesized_expression"];
+
+static PYTHON_PARITY: AtomicBool = AtomicBool::new(false);
+
+/// Make TypeScript analysis follow the Python crapper rules where this port is broader: only
+/// parentheses wrap a callback, and a variable initializer must itself be the function.
+pub fn set_python_parity(enabled: bool) {
+    PYTHON_PARITY.store(enabled, Ordering::Relaxed);
+}
+
+fn python_parity() -> bool {
+    PYTHON_PARITY.load(Ordering::Relaxed)
+}
+
+fn wrapper_kinds() -> &'static [&'static str] {
+    if python_parity() {
+        PARENTHESES_ONLY
+    } else {
+        WRAPPERS
+    }
+}
 
 fn is_nullish(node: Node<'_>) -> bool {
     if node.kind() == "binary_expression" {
@@ -131,6 +153,11 @@ pub(crate) fn has_body(node: Node<'_>) -> bool {
 
 fn unwrapped_child(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
+    if python_parity() {
+        return node
+            .children(&mut cursor)
+            .find(|c| c.kind() != "(" && c.kind() != ")");
+    }
     node.children(&mut cursor)
         .find(|c| c.is_named() && !WRAPPER_SKIP.contains(&c.kind()))
 }
@@ -138,7 +165,7 @@ fn unwrapped_child(node: Node<'_>) -> Option<Node<'_>> {
 pub(crate) fn unwrap_expression(node: Option<Node<'_>>) -> Option<Node<'_>> {
     let mut current = node;
     while let Some(cur) = current {
-        if !WRAPPERS.contains(&cur.kind()) {
+        if !wrapper_kinds().contains(&cur.kind()) {
             break;
         }
         current = unwrapped_child(cur);
@@ -243,7 +270,7 @@ fn callbacks(call: Node<'_>) -> Vec<Node<'_>> {
 fn argument_list_parent(node: Node<'_>) -> Option<Node<'_>> {
     let mut current = node.parent();
     while let Some(cur) = current {
-        if !WRAPPERS.contains(&cur.kind()) {
+        if !wrapper_kinds().contains(&cur.kind()) {
             break;
         }
         current = cur.parent();
@@ -376,7 +403,11 @@ fn declarator_callback(declarator: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
         return None;
     }
     let ident = child_of_type(declarator, &["identifier"])?;
-    let value = unwrap_expression(declarator.child_by_field_name("value"))?;
+    let value = if python_parity() {
+        child_of_type(declarator, CALLBACKS)?
+    } else {
+        unwrap_expression(declarator.child_by_field_name("value"))?
+    };
     if !CALLBACKS.contains(&value.kind()) {
         return None;
     }
