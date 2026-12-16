@@ -327,7 +327,9 @@ pub fn scan_hashed_with_cache(
     (entries, warnings)
 }
 
-pub(crate) fn scan_and_find_duplicates_resolved(
+/// Scan already-resolved `files` and pair their forms without reading or writing any cache.
+/// Pass `use_cache = false`: the library path then touches no file but the sources.
+pub fn scan_and_find_duplicates_resolved(
     files: &[PathBuf],
     root: &Path,
     min_lines: usize,
