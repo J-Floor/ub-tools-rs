@@ -15,7 +15,7 @@ Parity-verified pure Rust rewrites (`#![forbid(unsafe_code)]`) of Uncle Bob's qu
 
 ```mermaid
 flowchart LR
-    Agent["AI Agents or Terminal"] --> Skills["skills/ub-mode and skills/ub-quality-gate"]
+    Agent["AI Agents or Terminal"] --> Skills["skills/ub-mode, skills/ub-quality-gate, and skills/ub-close"]
     Skills --> Tools["bouncer, crapper, dryer, and mutator"]
     Agent --> Tools
     Tools --> Runtime["ub-runtime (priority, caps, locks, UBC1 cache)"]
@@ -70,16 +70,17 @@ Bundled skills under `skills/` preconfigure AI coding agents to pass `--json`, `
 | Skill | Purpose | Default CLI Flags | License |
 | --- | --- | --- | --- |
 | [`skills/ub-mode/`](skills/ub-mode/README.md) | Manual incremental coding discipline (`/ub-mode`, `disable-model-invocation: true`) across `bouncer`, `crapper`, `dryer`, and `mutator` | `bouncer --changed --json`, `crapper --changed-functions --json --threshold 10`, `dryer --focus-changed`, `mutator --scan --changed-lines --json`, `--no-metrics` | MIT ([LICENSE](skills/ub-mode/LICENSE)) |
-| [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md) | Model-invoked read-only quality verification after scoped code changes (CLI reference in [`references/ub-tools.md`](skills/ub-quality-gate/references/ub-tools.md)) | `bouncer --changed --json`, `crapper --changed-functions --no-metrics --json --threshold 10`, `dryer --focus-changed --threshold 0.8`, `mutator --scan --changed-lines --no-metrics --json` | 0BSD ([LICENSE](LICENSE)) |
+| [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md) | Model-invoked read-only quality verification after scoped code changes (CLI reference in [`references/ub-tools.md`](skills/ub-quality-gate/references/ub-tools.md)) | `gate_check.py --strict`, `bouncer --changed --json`, `crapper --changed-functions --no-metrics --json --threshold 10`, `dryer --focus-changed --threshold 0.8`, `mutator --scan --changed-lines --no-metrics --json` | 0BSD ([LICENSE](LICENSE)) |
+| [`skills/ub-close/`](skills/ub-close/README.md) | User-invoked (`/ub-close`, `disable-model-invocation: true`) fix-until-green closure loop backed by [`gate_check.py`](skills/ub-quality-gate/scripts/gate_check.py) | `gate_check.py --strict --crap-scope touched-packages --mutate-changed` | 0BSD ([LICENSE](LICENSE)) |
 
-Install both skills into your agent's skills directory (for example `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.gemini/skills/`, or `~/.grok/skills/`).
+Install the skills into your agent's skills directory (for example `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.gemini/skills/`, or `~/.grok/skills/`).
 
 ```sh
-cp -r skills/ub-mode skills/ub-quality-gate ~/.claude/skills/
+cp -r skills/ub-mode skills/ub-quality-gate skills/ub-close ~/.claude/skills/
 ```
 
 ```powershell
-Copy-Item -Recurse skills\ub-mode, skills\ub-quality-gate "$HOME\.claude\skills\"
+Copy-Item -Recurse skills\ub-mode, skills\ub-quality-gate, skills\ub-close "$HOME\.claude\skills\"
 ```
 
 ## Safeguards
@@ -162,4 +163,4 @@ Measured on a static snapshot of a 3,522-file TypeScript monorepo (`src/domain` 
 
 ## License
 
-The Rust workspace and [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md) use the BSD Zero Clause License (`0BSD`) preserving upstream attribution to Robert C. Martin in [LICENSE](LICENSE), while [`skills/ub-mode/`](skills/ub-mode/README.md) preserves its upstream MIT License in [skills/ub-mode/LICENSE](skills/ub-mode/LICENSE).
+The Rust workspace, [`skills/ub-quality-gate/`](skills/ub-quality-gate/README.md), and [`skills/ub-close/`](skills/ub-close/README.md) use the BSD Zero Clause License (`0BSD`) preserving upstream attribution to Robert C. Martin in [LICENSE](LICENSE), while [`skills/ub-mode/`](skills/ub-mode/README.md) preserves its upstream MIT License in [skills/ub-mode/LICENSE](skills/ub-mode/LICENSE).
