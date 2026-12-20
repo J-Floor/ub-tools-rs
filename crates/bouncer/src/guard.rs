@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use ub_runtime::{
@@ -10,7 +10,8 @@ use ub_runtime::{
 use crate::discover::RepoFile;
 use crate::model::{CheckDirection, Finding, Severity};
 use crate::parser::{
-    end_line, is_rust_cfg_test, node_text, parse_units, preceding_rust_attrs, start_line,
+    ParsedUnit, end_line, is_rust_cfg_test, node_text, parse_units, preceding_rust_attrs,
+    start_line,
 };
 
 const GUARD_CACHE_TOOL: &str = "bouncer-guard";
@@ -18,7 +19,7 @@ const GUARD_CACHE_VERSION: u32 = 1;
 const MAX_CACHED_FILES: usize = 500_000;
 
 #[derive(Debug, Clone)]
-struct TestCaseInfo {
+pub(crate) struct TestCaseInfo {
     name: String,
     start_line: usize,
     end_line: usize,
@@ -27,9 +28,9 @@ struct TestCaseInfo {
 }
 
 #[derive(Debug, Clone)]
-struct CachedGuardEntry {
-    stamp: FileStamp,
-    findings: Vec<Finding>,
+pub(crate) struct CachedGuardEntry {
+    pub(crate) stamp: FileStamp,
+    pub(crate) findings: Vec<Finding>,
 }
 
 /// Checks whether `line_1based` or its immediate predecessor has `// ub-guard-allow: <reason>` with at least 3 non-whitespace chars of reason.
@@ -876,12 +877,12 @@ fn walk_unit(node: tree_sitter::Node<'_>, in_test_ctx: bool, ctx: &mut ScanCtx<'
     }
 }
 
-fn scan_source(
+pub(crate) fn scan_source_with_units(
     source: &str,
+    units: &[ParsedUnit],
     rf: &RepoFile,
     is_incremental: bool,
 ) -> (Vec<Finding>, Vec<TestCaseInfo>) {
-    let units = parse_units(source, rf.language, &rf.rel_posix);
     let data = source.as_bytes();
     let lines: Vec<&str> = source.lines().collect();
     let supp_sev = if is_incremental {
@@ -891,7 +892,7 @@ fn scan_source(
     };
     let mut findings = Vec::new();
     let mut tests = Vec::new();
-    for unit in &units {
+    for unit in units {
         let mut ctx = ScanCtx {
             grammar: unit.grammar,
             data,
@@ -906,6 +907,15 @@ fn scan_source(
         tests = ctx.tests;
     }
     (findings, tests)
+}
+
+fn scan_source(
+    source: &str,
+    rf: &RepoFile,
+    is_incremental: bool,
+) -> (Vec<Finding>, Vec<TestCaseInfo>) {
+    let units = parse_units(source, rf.language, &rf.rel_posix);
+    scan_source_with_units(source, &units, rf, is_incremental)
 }
 
 fn extract_tests_only(source: &str, rf: &RepoFile) -> Vec<TestCaseInfo> {
@@ -1045,17 +1055,30 @@ fn decode_guard_cache(bytes: &[u8]) -> Option<HashMap<String, CachedGuardEntry>>
     Some(out)
 }
 
+pub(crate) fn guard_cache_path(root: &Path) -> PathBuf {
+    repo_cache_path(GUARD_CACHE_TOOL, GUARD_CACHE_VERSION, root)
+}
+
+pub(crate) fn load_guard_cache(cache_path: &Path) -> HashMap<String, CachedGuardEntry> {
+    load_cache_file(cache_path)
+        .and_then(|bytes| decode_guard_cache(&bytes))
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_guard_cache(cache_path: &Path, entries: &BTreeMap<String, CachedGuardEntry>) {
+    save_cache_file(cache_path, &encode_guard_cache(entries));
+}
+
 /// Run `guard` across all repository files in parallel with optional `UBC1` per-file caching.
 pub fn run_full(
     root: &Path,
     files: &[RepoFile],
     use_cache: bool,
 ) -> (Vec<Finding>, usize, usize) {
-    let cache_path = use_cache.then(|| repo_cache_path(GUARD_CACHE_TOOL, GUARD_CACHE_VERSION, root));
+    let cache_path = use_cache.then(|| guard_cache_path(root));
     let prior = cache_path
         .as_deref()
-        .and_then(load_cache_file)
-        .and_then(|bytes| decode_guard_cache(&bytes))
+        .map(load_guard_cache)
         .unwrap_or_default();
 
     struct FileResult {
@@ -1118,7 +1141,7 @@ pub fn run_full(
             }
             all_findings.extend(res.findings);
         }
-        save_cache_file(&path, &encode_guard_cache(&next_entries));
+        save_guard_cache(&path, &next_entries);
     } else {
         for res in per_file {
             all_findings.extend(res.findings);

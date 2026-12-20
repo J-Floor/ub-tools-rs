@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crapper_lib::aliases::{AliasTable, strip_jsonc};
+use crapper_lib::path_util::lookup_key;
 use serde_json::Value;
 
 use crate::discover::{RepoFile, resolve_path};
@@ -19,32 +21,16 @@ pub enum ResolvedImport {
     UnresolvedLocal(String),
 }
 
-#[derive(Debug, Clone, Default)]
-struct TsConfigPaths {
-    base_url: Option<String>,
-    paths: Vec<(String, Vec<String>)>,
-}
-
-/// Resolves raw import specifiers across the workspace using `tsconfig.json`, `Cargo.toml`, and `go.mod`.
+/// Resolves raw import specifiers across the workspace using shared aliases, `Cargo.toml`, and `go.mod`.
 #[derive(Debug, Clone)]
 pub struct ProjectResolver {
+    root: PathBuf,
     canonical: HashMap<String, String>,
     all_files: Vec<String>,
-    tsconfig: TsConfigPaths,
+    aliases: AliasTable,
     rust_crates: HashMap<String, String>,
     rust_pkg_deps: HashMap<String, HashMap<String, String>>,
     go_module: Option<String>,
-}
-
-fn lookup_key(rel: &str) -> String {
-    #[cfg(windows)]
-    {
-        rel.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        rel.to_string()
-    }
 }
 
 fn join_rel_posix(base_dir: &str, rel_spec: &str) -> Option<String> {
@@ -73,132 +59,9 @@ fn strip_js_ext(path: &str) -> &str {
     path
 }
 
-fn strip_json_comments(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    let mut in_string = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if in_string {
-            out.push(ch);
-            if ch == '\\' && i + 1 < bytes.len() {
-                i += 1;
-                out.push(bytes[i] as char);
-            } else if ch == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '/' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'/' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-                i += 2;
-                continue;
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
-}
-
 /// Strip JSONC comments and trailing commas without altering string literal contents.
 pub fn parse_jsonc(raw: &str) -> Option<Value> {
-    let no_comments = strip_json_comments(raw);
-    let chars: Vec<char> = no_comments.chars().collect();
-    let mut cleaned = String::with_capacity(no_comments.len());
-    let mut i = 0;
-    let mut in_string = false;
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_string {
-            cleaned.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                cleaned.push(chars[i]);
-            } else if ch == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            cleaned.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j < chars.len() && matches!(chars[j], '}' | ']') {
-                i += 1;
-                continue;
-            }
-        }
-        cleaned.push(ch);
-        i += 1;
-    }
-    serde_json::from_str(&cleaned).ok()
-}
-
-fn load_tsconfig(root: &Path) -> TsConfigPaths {
-    for name in ["tsconfig.json", "jsconfig.json"] {
-        let path = root.join(name);
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(val) = parse_jsonc(&raw) else {
-            continue;
-        };
-        let Some(opts) = val.get("compilerOptions") else {
-            continue;
-        };
-        let base_url = opts
-            .get("baseUrl")
-            .and_then(Value::as_str)
-            .map(|s| s.trim_matches('/').to_string());
-        let mut paths = Vec::new();
-        if let Some(obj) = opts.get("paths").and_then(Value::as_object) {
-            for (pat, arr) in obj {
-                let targets: Vec<String> = arr
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                if !targets.is_empty() {
-                    paths.push((pat.clone(), targets));
-                }
-            }
-        }
-        return TsConfigPaths { base_url, paths };
-    }
-    TsConfigPaths::default()
+    serde_json::from_str(&strip_jsonc(raw)).ok()
 }
 
 fn parse_cargo_toml_info(
@@ -346,13 +209,14 @@ impl ProjectResolver {
             canonical.insert(lookup_key(&f.rel_posix), f.rel_posix.clone());
             all_files.push(f.rel_posix.clone());
         }
-        let tsconfig = load_tsconfig(&root_resolved);
+        let aliases = AliasTable::load(&root_resolved);
         let (rust_crates, rust_pkg_deps) = load_rust_workspace(&root_resolved);
         let go_module = load_go_module(&root_resolved);
         Self {
+            root: root_resolved,
             canonical,
             all_files,
-            tsconfig,
+            aliases,
             rust_crates,
             rust_pkg_deps,
             go_module,
@@ -397,12 +261,56 @@ impl ProjectResolver {
         None
     }
 
+    fn is_existing_non_code_asset(&self, rel: &str) -> bool {
+        let clean = rel.trim_start_matches("./").trim_end_matches('/');
+        if clean.is_empty() {
+            return false;
+        }
+        if self.root.join(clean).is_file() {
+            return true;
+        }
+        for suffix in [".d.ts", ".d.mts", ".d.cts", "/index.d.ts"] {
+            if self.root.join(format!("{clean}{suffix}")).is_file() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_or_asset(&self, candidate: &str) -> Option<ResolvedImport> {
+        if let Some(hit) = self.resolve_js_candidate(candidate) {
+            return Some(ResolvedImport::Internal(hit));
+        }
+        if self.is_existing_non_code_asset(candidate) {
+            return Some(ResolvedImport::External);
+        }
+        None
+    }
+
+    fn resolve_js_non_relative(&self, clean: &str) -> ResolvedImport {
+        if self.aliases.matches_any(clean) {
+            for mapped in self.aliases.resolve_all(clean) {
+                if let Some(resolved) = self.resolve_or_asset(&mapped) {
+                    return resolved;
+                }
+            }
+            return ResolvedImport::UnresolvedLocal(clean.to_string());
+        }
+
+        for base in self.aliases.base_urls() {
+            if let Some(joined) = join_rel_posix(base, clean)
+                && let Some(resolved) = self.resolve_or_asset(&joined)
+            {
+                return resolved;
+            }
+        }
+
+        ResolvedImport::External
+    }
+
     fn resolve_js(&self, source_rel: &str, raw_spec: &str) -> ResolvedImport {
         let clean = raw_spec
-            .split('?')
-            .next()
-            .unwrap_or(raw_spec)
-            .split('#')
+            .split(['?', '#'])
             .next()
             .unwrap_or(raw_spec)
             .trim();
@@ -411,52 +319,11 @@ impl ProjectResolver {
         }
         if clean.starts_with("./") || clean.starts_with("../") || clean == "." || clean == ".." {
             let parent = source_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            if let Some(cand) = join_rel_posix(parent, clean)
-                && let Some(hit) = self.resolve_js_candidate(&cand)
-            {
-                return ResolvedImport::Internal(hit);
-            }
-            return ResolvedImport::UnresolvedLocal(clean.to_string());
+            return join_rel_posix(parent, clean)
+                .and_then(|cand| self.resolve_or_asset(&cand))
+                .unwrap_or_else(|| ResolvedImport::UnresolvedLocal(clean.to_string()));
         }
-
-        let base_prefix = self.tsconfig.base_url.as_deref().unwrap_or("");
-        for (pattern, targets) in &self.tsconfig.paths {
-            let matched = if let Some((pre, post)) = pattern.split_once('*') {
-                if clean.starts_with(pre)
-                    && clean.ends_with(post)
-                    && clean.len() >= pre.len() + post.len()
-                {
-                    Some(&clean[pre.len()..clean.len() - post.len()])
-                } else {
-                    None
-                }
-            } else if pattern == clean {
-                Some("")
-            } else {
-                None
-            };
-            if let Some(star_val) = matched {
-                for target in targets {
-                    let expanded = target.replace('*', star_val);
-                    let trimmed = expanded.trim_start_matches("./");
-                    if let Some(joined) = join_rel_posix(base_prefix, trimmed)
-                        && let Some(hit) = self.resolve_js_candidate(&joined)
-                    {
-                        return ResolvedImport::Internal(hit);
-                    }
-                }
-                return ResolvedImport::UnresolvedLocal(clean.to_string());
-            }
-        }
-
-        if let Some(base) = self.tsconfig.base_url.as_deref()
-            && let Some(joined) = join_rel_posix(base, clean)
-            && let Some(hit) = self.resolve_js_candidate(&joined)
-        {
-            return ResolvedImport::Internal(hit);
-        }
-
-        ResolvedImport::External
+        self.resolve_js_non_relative(clean)
     }
 
     fn rust_crate_dir_of(&self, source_rel: &str) -> Option<&str> {
@@ -1161,6 +1028,74 @@ mod tests {
         assert_eq!(
             resolver.resolve_import("src/app.ts", "typescript", &raw[2]),
             ResolvedImport::External
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_vite_aliases_tsconfig_references_and_existing_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "bouncer_imports_vite_assets_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/renderer/src")).unwrap();
+        std::fs::create_dir_all(dir.join("src/types")).unwrap();
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            r#"{ "references": [{ "path": "./tsconfig.web.json" }] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tsconfig.web.json"),
+            r#"{ "compilerOptions": { "paths": { "@renderer/*": ["./src/renderer/src/*"] } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("vite.config.ts"),
+            "export default { resolve: { alias: { '@shared-types': resolve(__dirname, 'src/types') } } };\n",
+        )
+        .unwrap();
+        let target = dir.join("src/renderer/src/main.ts");
+        std::fs::write(&target, "export const main = 1;\n").unwrap();
+        std::fs::write(dir.join("src/renderer/src/style.css"), "body {}\n").unwrap();
+        std::fs::write(
+            dir.join("src/types/env.d.ts"),
+            "export interface Env { DEV: boolean }\n",
+        )
+        .unwrap();
+
+        let files = vec![RepoFile {
+            abs_path: target,
+            rel_posix: "src/renderer/src/main.ts".to_string(),
+            language: "typescript",
+            is_test: false,
+        }];
+        let resolver = ProjectResolver::load(&dir, &files);
+        let src = "\
+import { main } from '@renderer/main';
+import './style.css';
+import type { Env } from '@shared-types/env';
+import '@renderer/missing';
+";
+        let raw = extract_imports(src, "typescript", "src/renderer/src/app.ts");
+        assert_eq!(raw.len(), 4);
+        assert_eq!(
+            resolver.resolve_import("src/renderer/src/app.ts", "typescript", &raw[0]),
+            ResolvedImport::Internal("src/renderer/src/main.ts".to_string())
+        );
+        assert_eq!(
+            resolver.resolve_import("src/renderer/src/app.ts", "typescript", &raw[1]),
+            ResolvedImport::External
+        );
+        assert_eq!(
+            resolver.resolve_import("src/renderer/src/app.ts", "typescript", &raw[2]),
+            ResolvedImport::External
+        );
+        assert_eq!(
+            resolver.resolve_import("src/renderer/src/app.ts", "typescript", &raw[3]),
+            ResolvedImport::UnresolvedLocal("@renderer/missing".to_string())
         );
 
         let _ = std::fs::remove_dir_all(&dir);

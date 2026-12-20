@@ -2,6 +2,7 @@
 
 pub use tree_sitter;
 
+pub mod aliases;
 pub mod analyze;
 pub mod cache;
 pub mod cli;
@@ -15,4 +16,5 @@ pub mod report;
 pub mod runners;
 
 pub(crate) mod git_diff;
-pub(crate) mod path_util;
+pub(crate) mod js_specs;
+pub mod path_util;

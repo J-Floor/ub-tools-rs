@@ -13,6 +13,17 @@ Confirm all tools are on `PATH` (`command -v bouncer crapper dryer mutator` on P
 
 If a changed file's language is outside a tool's supported list, record that tool as `N/A` with the reason.
 
+## Strict verifier (`scripts/gate_check.py`)
+
+Use [`scripts/gate_check.py`](../scripts/gate_check.py) to run the strict gate pipeline and get a single JSON verdict (`overall`: `PASS | INCOMPLETE | FAIL`, exit `0` only on `PASS`):
+
+```sh
+python "<skill-dir>/scripts/gate_check.py" --strict [--base <ref>] [--crap-scope changed-functions|touched-packages|full] [--dry-scope focus-changed|full] [--mutate-changed] [--mutate-lines <n,n,...> --mutate-path <file>] [--reuse-coverage] [--no-cache]
+```
+
+- Automatically handles Go test output (`ok ...` lines printed to `stdout` before JSON `{` in `crapper --json` and `mutator --json`).
+- Fails on `bouncer` warnings when `--strict` is set, fails on stale coverage (`older than`), and fails on `dryer` JSON `summary.duplicates > 0`.
+
 ## `bouncer` (Boundaries: `guard`, `deps`, `contract`)
 
 ```sh
@@ -33,8 +44,7 @@ crapper --changed-functions --no-metrics --json --threshold 10
 - Add `--base <ref>` for committed branch diffs.
 - Use `--use-existing-coverage` only when up-to-date coverage is already on disk. If `crapper` prints `[crapper] WARN: coverage report is older than ...` on `stderr`, refresh coverage before claiming a verified `PASS`, or record stale coverage in **Limitations** as `INCOMPLETE`.
 - Use `--no-coverage` only if complexity-only scoring is explicitly accepted. It skips on-disk LCOV reports, sets coverage and CRAP to `N/A`, and disables `--threshold` enforcement (exits `0` with `WARN`, never a verified CRAP `PASS`; use `--use-existing-coverage` to reuse existing coverage without rerunning tests, and never combine the two flags).
-- `--changed-functions` implies `--no-metrics` and prints untouched over-threshold legacy counts on `stderr`. Record those in **Limitations** without failing unrelated scoped changes.
-- Fall back to `--changed` or explicit paths only when whole-file complexity is requested.
+- `--changed-functions` implies `--no-metrics` and prints untouched over-threshold legacy counts on `stderr`. To clear touched-package legacy debt, pass the touched package directories (`crapper --no-metrics --json --threshold 10 <dirs...>`) or omit `--changed-functions` for whole-repo audits.
 - **Exit codes.** `0` within threshold (or no `--threshold` / no coverage), `1` usage, git, or I/O error, `2` worst CRAP exceeded `--threshold` (threshold breach, not a crash).
 
 ## `dryer` (structural duplication, default target `< 0.8`)
@@ -45,18 +55,18 @@ dryer --focus-changed --json --threshold 0.8
 
 - Add `--base <ref>` for committed branch diffs. Pass `-s <source-root>` or path arguments when targeting a specific source root so duplicates against unchanged code are still detected.
 - `--focus-changed` implies `--no-metrics`, reports only pairs overlapping changed lines (plus all forms in new files), skips untouched legacy-only pairing, and prints the skipped untouched-form count on `stderr`.
-- Inspect potential intentional duplication before recommending abstraction.
-- **Exit codes.** `0` report written (always inspect JSON; exit `0` does not mean zero duplicates), `1` usage error, `2` unknown format.
+- **Exit `0` does not mean zero duplicates.** Always inspect JSON `summary.duplicates` and `candidates`. Genuine clones must be extracted; intentional decoupled pairs require an explicit structural rationale in the report.
+- **Exit codes.** `0` report written (always inspect JSON), `1` usage error, `2` unknown format.
 
-## `mutator` (High-risk changed decision logic only)
+## `mutator` (Targeted decision logic)
 
 1. **Read-only site scan.**
    ```sh
    mutator --scan --changed-lines --json
    ```
    Add `--base <ref>` for committed branch diffs. Fall back to `--changed` or explicit paths for full files.
-2. **Filter to decision logic.** Exclude logging, telemetry, formatting, and non-decision boilerplate. Keep only high-risk changed branches (guards, conditions, retries, state transitions).
-3. **Estimate runtime before launching.** Compute `selected_sites * single_run_seconds / workers`. If high-risk sites exceed a ~2 to 3 minute batch, split into sequential `--lines` batches or report remaining untested high-risk lines as `NOT_RUN` / `INCOMPLETE`. Never drop high-risk changed branches or narrow `--test-command` past required assertions just to produce a fast `PASS`.
+2. **Filter to decision logic.** Exclude logging, telemetry, formatting, and non-decision boilerplate. Keep changed branches (guards, conditions, retries, state transitions).
+3. **Estimate runtime before launching.** Compute `selected_sites * single_run_seconds / workers`. If sites exceed a ~2 to 3 minute batch, split into sequential `--lines` batches or report remaining untested lines as `NOT_RUN` / `INCOMPLETE`. Never drop changed branches or narrow `--test-command` past required assertions just to produce a fast `PASS`.
 4. **Run targeted mutations.**
    ```sh
    mutator --lines <n,n,...> --json --no-metrics
@@ -64,5 +74,5 @@ dryer --focus-changed --json --threshold 0.8
    - Vitest and `vp test` repos automatically scope related tests via the import graph, inject `--bail=1` and single-worker mode, and reuse persistent per-worker Vitest runners (opt out with `--no-persistent-runner` or `UB_TOOLS_NO_PERSISTENT_RUNNER=1`).
    - For other slow runners, pass `--test-command "<scoped unit test cmd>"`. Set `--timeout <seconds>` to cap hanging mutants.
    - Keep `--no-metrics` when verification must leave `.metrics/mutate/` clean. Full runs without `--no-metrics` write `.metrics/mutate/*.edn` with incremental mid-run checkpoints. Live progress streams on `stderr`.
-   - Report killed, survived, uncovered, timed-out, and equivalent/unsupported mutants distinctly, and separate `this run` (`executed_killed` / `executed_survived`) from `carried-forward` snapshot outcomes. Do not claim all surviving mutants are defects.
+   - Report killed, survived, uncovered, timed-out, and equivalent/unsupported mutants distinctly, and separate `this run` (`executed_killed` / `executed_survived`) from `carried-forward` snapshot outcomes.
 - **Exit codes.** `0` every executed mutant killed (or nothing to run), `1` usage error, `2` baseline tests failed, `3` at least one mutant survived.

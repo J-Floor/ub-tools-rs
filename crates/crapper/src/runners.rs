@@ -7,7 +7,8 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::discover::{is_test_file, language_of};
-use crate::path_util::{resolve_path, to_posix};
+use crate::js_specs::scoped_vitest_specs;
+use crate::path_util::{relative_posix, resolve_path, to_posix};
 
 const MAVEN_ARGS: &[&str] = &[
     "-q",
@@ -24,6 +25,24 @@ const VITEST_CONFIGS: &[&str] = &[
     "vitest.config.mjs",
     "vitest.config.cjs",
 ];
+
+const VITE_CONFIGS: &[&str] = &[
+    "vite.config.ts",
+    "vite.config.mts",
+    "vite.config.cts",
+    "vite.config.js",
+    "vite.config.mjs",
+    "vite.config.cjs",
+];
+
+const MAX_SCOPED_INCLUDES: usize = 64;
+const MAX_RELATED_TARGETS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsTestLauncher {
+    VitePlus,
+    VitestCli,
+}
 
 const PYTHON_MARKERS: &[&str] = &[
     "pyproject.toml",
@@ -283,6 +302,57 @@ fn package_json(
     Ok(Some(obj))
 }
 
+fn find_in_ancestors(start: &Path, suffix: &Path) -> Option<PathBuf> {
+    let mut current = resolve_path(start);
+    loop {
+        let candidate = current.join(suffix);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        let parent = current.parent()?;
+        if parent == current {
+            return None;
+        }
+        current = parent.to_path_buf();
+    }
+}
+
+fn has_dep(data: &serde_json::Map<String, Value>, name: &str) -> bool {
+    ["dependencies", "devDependencies", "peerDependencies"]
+        .into_iter()
+        .any(|section| {
+            data.get(section)
+                .and_then(Value::as_object)
+                .is_some_and(|deps| deps.contains_key(name))
+        })
+}
+
+fn package_has_vite_test_config(package: &Path) -> bool {
+    VITE_CONFIGS.iter().any(|name| {
+        let cfg = package.join(name);
+        cfg.is_file()
+            && fs::read_to_string(&cfg).is_ok_and(|text| {
+                text.contains("test:") || text.contains("test :") || text.contains("vitest")
+            })
+    })
+}
+
+fn uses_vite_plus(
+    package: &Path,
+    data: &serde_json::Map<String, Value>,
+    scripts: &serde_json::Map<String, Value>,
+) -> bool {
+    if has_dep(data, "vite-plus") {
+        return scripts.contains_key("test")
+            || VITEST_CONFIGS.iter().any(|n| package.join(n).is_file())
+            || package_has_vite_test_config(package);
+    }
+    scripts
+        .get("test")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "vp" || s.starts_with("vp ") || s.contains("vite-plus"))
+}
+
 fn uses_vitest(package: &Path, scripts: &serde_json::Map<String, Value>) -> bool {
     if scripts
         .get("test")
@@ -294,16 +364,25 @@ fn uses_vitest(package: &Path, scripts: &serde_json::Map<String, Value>) -> bool
     VITEST_CONFIGS
         .iter()
         .any(|name| package.join(name).is_file())
+        || package_has_vite_test_config(package)
+}
+
+fn detect_js_launcher(
+    package: &Path,
+    data: &serde_json::Map<String, Value>,
+    scripts: &serde_json::Map<String, Value>,
+) -> Option<JsTestLauncher> {
+    if uses_vite_plus(package, data, scripts) {
+        return Some(JsTestLauncher::VitePlus);
+    }
+    if uses_vitest(package, scripts) {
+        return Some(JsTestLauncher::VitestCli);
+    }
+    None
 }
 
 fn vitest_version(package: &Path) -> Option<String> {
-    let installed = package
-        .join("node_modules")
-        .join("vitest")
-        .join("package.json");
-    if !installed.is_file() {
-        return None;
-    }
+    let installed = find_in_ancestors(package, Path::new("node_modules/vitest/package.json"))?;
     let text = fs::read_to_string(&installed).ok()?;
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(obj)) => obj
@@ -343,13 +422,15 @@ fn restore_manifests(snapshot: Vec<(PathBuf, Option<Vec<u8>>)>) {
 }
 
 fn ensure_vitest_coverage(package: &Path) -> bool {
+    if find_in_ancestors(package, Path::new("node_modules/@vitest/coverage-v8"))
+        .is_some_and(|p| p.is_dir())
+    {
+        return true;
+    }
     let provider = package
         .join("node_modules")
         .join("@vitest")
         .join("coverage-v8");
-    if provider.is_dir() {
-        return true;
-    }
     let spec = match vitest_version(package) {
         Some(v) => format!("@vitest/coverage-v8@{v}"),
         None => "@vitest/coverage-v8".to_string(),
@@ -394,45 +475,113 @@ pub fn typescript_packages(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     packages.into_iter().collect()
 }
 
-fn vitest_includes(package: &Path, files: &[PathBuf]) -> Vec<String> {
+fn package_rel_js_files(package: &Path, files: &[PathBuf], skip_tests: bool) -> Vec<String> {
     let package = resolve_path(package);
-    let mut includes = Vec::new();
+    let mut out = BTreeSet::new();
     for file in files {
-        if !is_js_language(language_of(file)) || is_test_file(file) {
+        if !is_js_language(language_of(file)) || (skip_tests && is_test_file(file)) {
             continue;
         }
-        let resolved = resolve_path(file);
-        if let Ok(rel) = resolved.strip_prefix(&package) {
-            includes.push(to_posix(rel));
+        if let Some(rel) = relative_posix(file, &package) {
+            out.insert(rel);
         }
     }
-    includes
+    out.into_iter().collect()
 }
 
-fn vitest_coverage_command(package: &Path, files: &[PathBuf], report_dir: &Path) -> Vec<String> {
-    let binary = package.join("node_modules").join(".bin").join("vitest");
-    let mut command = if binary.is_file() {
-        vec![binary.to_string_lossy().into_owned()]
-    } else {
-        vec!["npx".into(), "vitest".into()]
-    };
+fn local_bin_candidates(package: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let suffixes = [
+        format!("node_modules/.bin/{name}.cmd"),
+        format!("node_modules/.bin/{name}.exe"),
+        format!("node_modules/.bin/{name}"),
+    ];
+    #[cfg(not(windows))]
+    let suffixes = [format!("node_modules/.bin/{name}")];
+
+    for suffix in &suffixes {
+        if let Some(found) = find_in_ancestors(package, Path::new(suffix))
+            && found.is_file()
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn launcher_prefix(package: &Path, launcher: JsTestLauncher) -> Vec<String> {
+    match launcher {
+        JsTestLauncher::VitePlus => {
+            if let Some(bin) = local_bin_candidates(package, "vp") {
+                vec![bin.to_string_lossy().into_owned(), "test".into(), "run".into()]
+            } else if which_program("vp").is_some() {
+                vec!["vp".into(), "test".into(), "run".into()]
+            } else {
+                vec!["npx".into(), "vp".into(), "test".into(), "run".into()]
+            }
+        }
+        JsTestLauncher::VitestCli => {
+            if let Some(mjs) = find_in_ancestors(package, Path::new("node_modules/vitest/vitest.mjs"))
+                && mjs.is_file()
+            {
+                vec![
+                    "node".into(),
+                    mjs.to_string_lossy().into_owned(),
+                    "run".into(),
+                ]
+            } else if let Some(bin) = local_bin_candidates(package, "vitest") {
+                vec![bin.to_string_lossy().into_owned(), "run".into()]
+            } else {
+                vec!["npx".into(), "vitest".into(), "run".into()]
+            }
+        }
+    }
+}
+
+fn vitest_coverage_command(
+    root: &Path,
+    package: &Path,
+    files: &[PathBuf],
+    report_dir: &Path,
+    launcher: JsTestLauncher,
+    scoped: bool,
+) -> Vec<String> {
+    let mut command = launcher_prefix(package, launcher);
     command.extend([
-        "run".into(),
         "--coverage".into(),
         "--coverage.reporter=lcov".into(),
         format!("--coverage.reportsDirectory={}", report_dir.display()),
         "--coverage.reportOnFailure=true".into(),
     ]);
-    for inc in vitest_includes(package, files) {
-        command.push(format!("--coverage.include={inc}"));
+    let includes = package_rel_js_files(package, files, true);
+    if includes.len() <= MAX_SCOPED_INCLUDES {
+        for inc in includes {
+            command.push(format!("--coverage.include={inc}"));
+        }
+    }
+    if scoped {
+        let specs = scoped_vitest_specs(root, package, files);
+        if !specs.is_empty() {
+            command.push("--passWithNoTests".into());
+            command.extend(specs);
+        } else {
+            let pkg_targets = package_rel_js_files(package, files, false);
+            if !pkg_targets.is_empty() && pkg_targets.len() <= MAX_RELATED_TARGETS {
+                command.push("--related".into());
+                command.extend(pkg_targets);
+                command.push("--passWithNoTests".into());
+            }
+        }
     }
     command
 }
 
-pub fn typescript_command(
+fn typescript_command_for_root(
+    root: &Path,
     package: &Path,
     files: &[PathBuf],
     report_dir: &Path,
+    scoped: bool,
 ) -> Result<Option<Vec<String>>, PackageJsonError> {
     let Some(data) = package_json(package)? else {
         return Ok(None);
@@ -445,8 +594,10 @@ pub fn typescript_command(
     if scripts.contains_key("coverage") {
         return Ok(Some(vec!["npm".into(), "run".into(), "coverage".into()]));
     }
-    if uses_vitest(package, &scripts) {
-        return Ok(Some(vitest_coverage_command(package, files, report_dir)));
+    if let Some(launcher) = detect_js_launcher(package, &data, &scripts) {
+        return Ok(Some(vitest_coverage_command(
+            root, package, files, report_dir, launcher, scoped,
+        )));
     }
     if !scripts.contains_key("test") {
         return Ok(None);
@@ -461,6 +612,14 @@ pub fn typescript_command(
         "npm".into(),
         "test".into(),
     ]))
+}
+
+pub fn typescript_command(
+    package: &Path,
+    files: &[PathBuf],
+    report_dir: &Path,
+) -> Result<Option<Vec<String>>, PackageJsonError> {
+    typescript_command_for_root(package, package, files, report_dir, false)
 }
 
 fn coverage_report(root: &Path, module: &Path, language: &str) -> PathBuf {
@@ -1074,17 +1233,33 @@ fn cover_go(root: &Path, files: &[PathBuf]) {
     }
 }
 
+fn is_vp_command(command: &[String]) -> bool {
+    let is_vp_stem = |part: &str| {
+        Path::new(part)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("vp"))
+    };
+    command.first().is_some_and(|p| is_vp_stem(p))
+        || (command.first().map(String::as_str) == Some("npx")
+            && command.get(1).is_some_and(|p| is_vp_stem(p)))
+}
+
 fn needs_vitest_provider(command: &[String]) -> bool {
-    if command.len() >= 3 && command[0] == "npm" && command[1] == "run" && command[2] == "coverage"
+    if (command.len() >= 3 && command[0] == "npm" && command[1] == "run" && command[2] == "coverage")
+        || is_vp_command(command)
     {
         return false;
     }
-    command
-        .iter()
-        .any(|part| Path::new(part).file_name().and_then(|n| n.to_str()) == Some("vitest"))
+    command.iter().any(|part| {
+        Path::new(part)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("vitest"))
+    })
 }
 
-fn cover_typescript(root: &Path, files: &[PathBuf]) {
+fn cover_typescript(root: &Path, files: &[PathBuf], scoped: bool) {
     let packages = typescript_packages(root, files);
     if packages.is_empty() {
         warn("No package.json; skipping TypeScript coverage.");
@@ -1093,7 +1268,7 @@ fn cover_typescript(root: &Path, files: &[PathBuf]) {
     for package in packages {
         let report = coverage_report(root, &package, "typescript");
         let report_dir = report.parent().unwrap_or(root);
-        let command = match typescript_command(&package, files, report_dir) {
+        let command = match typescript_command_for_root(root, &package, files, report_dir, scoped) {
             Ok(Some(cmd)) => cmd,
             Ok(None) => {
                 warn(&format!(
@@ -1313,7 +1488,29 @@ fn cover_swift(root: &Path, files: &[PathBuf]) {
     }
 }
 
+fn dispatch_lang_coverage(lang: &str, root: &Path, files: &[PathBuf], scoped: bool) {
+    match lang {
+        "clojure" => cover_clojure(root),
+        "java" => cover_java(root, files),
+        "go" => cover_go(root, files),
+        "typescript" => cover_typescript(root, files, scoped),
+        "python" => cover_python(root, files),
+        "rust" => cover_rust(root, files),
+        "swift" => cover_swift(root, files),
+        _ => {}
+    }
+}
+
 pub fn run_coverage(root: &Path, files: &[PathBuf], command: Option<&str>) -> i32 {
+    run_coverage_scoped(root, files, command, false)
+}
+
+pub(crate) fn run_coverage_scoped(
+    root: &Path,
+    files: &[PathBuf],
+    command: Option<&str>,
+    scoped: bool,
+) -> i32 {
     let root = resolve_path(root);
     if let Some(cmd) = command.filter(|s| !s.is_empty()) {
         let code = run_shell(&ShellCommand::Shell(cmd.to_string()), &root);
@@ -1338,19 +1535,102 @@ pub fn run_coverage(root: &Path, files: &[PathBuf], command: Option<&str>) -> i3
         "rust",
         "swift",
     ] {
-        if !present.contains(lang) {
-            continue;
-        }
-        match lang {
-            "clojure" => cover_clojure(&root),
-            "java" => cover_java(&root, files),
-            "go" => cover_go(&root, files),
-            "typescript" => cover_typescript(&root, files),
-            "python" => cover_python(&root, files),
-            "rust" => cover_rust(&root, files),
-            "swift" => cover_swift(&root, files),
-            _ => {}
+        if present.contains(lang) {
+            dispatch_lang_coverage(lang, &root, files, scoped);
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crapper_runners_test_{name}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn detects_vite_plus_and_builds_scoped_command_from_specs() {
+        let root = temp_dir("vp_scoped");
+        write_file(
+            &root.join("package.json"),
+            r#"{
+                "name": "app",
+                "scripts": { "test": "vp test run" },
+                "devDependencies": { "vite-plus": "0.1.0" }
+            }"#,
+        );
+        write_file(
+            &root.join("vite.config.ts"),
+            "export default { test: { globals: true } };\n",
+        );
+        write_file(
+            &root.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+        );
+        let target = root.join("src/utils/calc.ts");
+        write_file(&target, "export const add = (a: number, b: number) => a + b;\n");
+        write_file(
+            &root.join("tests/calc.test.ts"),
+            "import { add } from '@/utils/calc';\n",
+        );
+
+        let report_dir = root.join("target/coverage/typescript");
+        let cmd = typescript_command_for_root(&root, &root, &[target], &report_dir, true)
+            .unwrap()
+            .expect("command");
+        assert!(!needs_vitest_provider(&cmd));
+        assert!(cmd.contains(&"test".to_string()));
+        assert!(cmd.contains(&"run".to_string()));
+        assert!(cmd.contains(&"--coverage".to_string()));
+        assert!(cmd.contains(&"--coverage.include=src/utils/calc.ts".to_string()));
+        assert!(cmd.contains(&"tests/calc.test.ts".to_string()));
+        assert!(!cmd.contains(&"--related".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn falls_back_to_related_when_scoped_has_no_static_spec() {
+        let root = temp_dir("vp_related");
+        write_file(
+            &root.join("package.json"),
+            r#"{
+                "name": "app",
+                "scripts": { "test": "vitest run" }
+            }"#,
+        );
+        write_file(&root.join("vite.config.ts"), "export default { test: {} };\n");
+        let target = root.join("src/orphan.ts");
+        write_file(&target, "export const orphan = 1;\n");
+
+        let report_dir = root.join("target/coverage/typescript");
+        let cmd = typescript_command_for_root(&root, &root, &[target], &report_dir, true)
+            .unwrap()
+            .expect("command");
+        assert!(needs_vitest_provider(&cmd));
+        assert!(cmd.contains(&"--related".to_string()));
+        assert!(cmd.contains(&"src/orphan.ts".to_string()));
+        assert!(cmd.contains(&"--passWithNoTests".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

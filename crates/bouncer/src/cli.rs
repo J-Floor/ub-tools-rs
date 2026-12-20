@@ -11,8 +11,9 @@ use ub_runtime::{
 use crate::contract;
 use crate::deps::{self, DEFAULT_MAX_FANOUT};
 use crate::discover::{RepoFile, classify_file, resolve_path, to_posix, walk_repo_files};
+use crate::full_scan::run_full_combined;
 use crate::guard;
-use crate::index::RepoIndex;
+use crate::index::{CacheWritePolicy, RepoIndex};
 use crate::layers::{DEFAULT_LAYERS_FILENAME, generate_starter_layers, load_layers_config};
 use crate::model::{CheckDirection, CheckReport, RunMode, Severity};
 use crate::report::{format_json, format_stderr_verdict, format_text};
@@ -491,7 +492,12 @@ fn run_incremental_mode(
 
         let _slot = acquire_global_scan_slot().ok().flatten();
         let all_files = walk_repo_files(root_resolved, &[]);
-        let index = RepoIndex::build(root_resolved, all_files, !opts.no_cache);
+        let index = RepoIndex::build_with_policy(
+            root_resolved,
+            all_files,
+            !opts.no_cache,
+            CacheWritePolicy::SkipSmallDelta { max_misses: 32 },
+        );
         report.summary.cache_hits += index.cache_hits;
         report.summary.cache_misses += index.cache_misses;
 
@@ -524,6 +530,71 @@ fn run_incremental_mode(
     finish_and_emit(report, opts, started, out, err)
 }
 
+fn run_index_checks(
+    index: &RepoIndex,
+    need_deps: bool,
+    need_contract: bool,
+    layers_cfg: Option<&crate::layers::LayersConfig>,
+    report: &mut CheckReport,
+) {
+    if need_deps {
+        let (findings, scanned) = deps::run_full(index, layers_cfg);
+        report.findings.extend(findings);
+        mark_direction(report, CheckDirection::Deps, scanned, None);
+    }
+    if need_contract {
+        let (findings, scanned) = contract::run_full(index);
+        report.findings.extend(findings);
+        mark_direction(report, CheckDirection::Contract, scanned, None);
+    }
+}
+
+fn mark_fail_fast_skips(opts: &CliOptions, report: &mut CheckReport) {
+    for dir in [CheckDirection::Deps, CheckDirection::Contract] {
+        if opts.directions.contains(&dir) {
+            mark_direction(
+                report,
+                dir,
+                0,
+                Some("skipped by --fail-fast after guard error".to_string()),
+            );
+        }
+    }
+}
+
+fn run_full_selective(
+    opts: &CliOptions,
+    root_resolved: &Path,
+    files: Vec<RepoFile>,
+    layers_cfg: Option<&crate::layers::LayersConfig>,
+    report: &mut CheckReport,
+) {
+    let need_guard = opts.directions.contains(&CheckDirection::Guard);
+    let need_deps = opts.directions.contains(&CheckDirection::Deps);
+    let need_contract = opts.directions.contains(&CheckDirection::Contract);
+
+    if need_guard {
+        let (findings, hits, misses) = guard::run_full(root_resolved, &files, !opts.no_cache);
+        report.summary.cache_hits += hits;
+        report.summary.cache_misses += misses;
+        let guard_failed = findings.iter().any(|f| f.severity == Severity::Error);
+        report.findings.extend(findings);
+        mark_direction(report, CheckDirection::Guard, files.len(), None);
+
+        if opts.fail_fast && guard_failed {
+            mark_fail_fast_skips(opts, report);
+            return;
+        }
+    }
+
+    if need_deps || need_contract {
+        let index = RepoIndex::build(root_resolved, files, !opts.no_cache);
+        report.summary.cache_hits += index.cache_hits;
+        report.summary.cache_misses += index.cache_misses;
+        run_index_checks(&index, need_deps, need_contract, layers_cfg, report);
+    }
+}
+
 fn run_full_mode(
     opts: &CliOptions,
     root_resolved: &Path,
@@ -536,47 +607,22 @@ fn run_full_mode(
     let files = walk_repo_files(root_resolved, &opts.positionals);
     let mut report = CheckReport::new(RunMode::Full);
 
-    if opts.directions.contains(&CheckDirection::Guard) {
-        let (findings, hits, misses) = guard::run_full(root_resolved, &files, !opts.no_cache);
-        report.summary.cache_hits += hits;
-        report.summary.cache_misses += misses;
-        let guard_failed = findings.iter().any(|f| f.severity == Severity::Error);
-        report.findings.extend(findings);
-        mark_direction(&mut report, CheckDirection::Guard, files.len(), None);
-
-        if opts.fail_fast && guard_failed {
-            for dir in [CheckDirection::Deps, CheckDirection::Contract] {
-                if opts.directions.contains(&dir) {
-                    mark_direction(
-                        &mut report,
-                        dir,
-                        0,
-                        Some("skipped by --fail-fast after guard error".to_string()),
-                    );
-                }
-            }
-            return finish_and_emit(report, opts, started, out, err);
-        }
-    }
-
+    let need_guard = opts.directions.contains(&CheckDirection::Guard);
     let need_deps = opts.directions.contains(&CheckDirection::Deps);
     let need_contract = opts.directions.contains(&CheckDirection::Contract);
-    if need_deps || need_contract {
-        let index = RepoIndex::build(root_resolved, files, !opts.no_cache);
-        report.summary.cache_hits += index.cache_hits;
-        report.summary.cache_misses += index.cache_misses;
-        if need_deps {
-            let (findings, scanned) = deps::run_full(&index, layers_cfg);
-            report.findings.extend(findings);
-            mark_direction(&mut report, CheckDirection::Deps, scanned, None);
-        }
-        if need_contract {
-            let (findings, scanned) = contract::run_full(&index);
-            report.findings.extend(findings);
-            mark_direction(&mut report, CheckDirection::Contract, scanned, None);
-        }
+
+    if !opts.fail_fast && need_guard && (need_deps || need_contract) {
+        let total_files = files.len();
+        let combined = run_full_combined(root_resolved, files, !opts.no_cache);
+        report.summary.cache_hits += combined.guard_hits + combined.index.cache_hits;
+        report.summary.cache_misses += combined.guard_misses + combined.index.cache_misses;
+        report.findings.extend(combined.guard_findings);
+        mark_direction(&mut report, CheckDirection::Guard, total_files, None);
+        run_index_checks(&combined.index, need_deps, need_contract, layers_cfg, &mut report);
+        return finish_and_emit(report, opts, started, out, err);
     }
 
+    run_full_selective(opts, root_resolved, files, layers_cfg, &mut report);
     finish_and_emit(report, opts, started, out, err)
 }
 
